@@ -6,7 +6,6 @@ import time
 import requests
 import struct
 import zlib
-from flask import Response
 import tempfile
 import openpyxl
 import yfinance as yf
@@ -15,16 +14,13 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from watchlist import FALLBACK_SYMBOLS 
+from flask import Flask, render_template, jsonify, request, send_file, Response
+
+from watchlist import FALLBACK_SYMBOLS
 from watchlist import ALERT_WATCHLIST
 from news_alerts import get_all_new_updates_messages
 from nse_alerts import build_news_and_filings_alert
 from logger_config import get_logger, LOG_BUFFER
-
-
-
-
-from flask import Flask, render_template, jsonify, request, send_file, Response
 
 os.makedirs("/tmp/py-yfinance", exist_ok=True)
 yf.set_tz_cache_location("/tmp/py-yfinance")
@@ -42,11 +38,9 @@ ALL_SYMBOLS = []
 SYM_TIME = 0
 PRICE_CACHE = {}
 
-
-
-
 EXCLUDED_SERIES = {"ST", "BE", "SM", "RR", "BZ", "IT", "GC"}
 EXCLUDED_SUFFIXES = ("-ST", "-BE", "-SM", "-RR", "-BZ")
+
 
 def get_all_nse_symbols():
     global ALL_SYMBOLS, SYM_TIME
@@ -54,7 +48,7 @@ def get_all_nse_symbols():
         return ALL_SYMBOLS
 
     # Only fetch Mainboard Equities CSV (do NOT fetch SME_EQUITY_L.csv)
-        url = "https://nsearchives." + "nseindia.com" + "/content/equities/EQUITY_L.csv"
+    url = "https://nsearchives." + "nseindia.com" + "/content/equities/EQUITY_L.csv"
     try:
         r = SESSION.get(url, timeout=8)
         if r.status_code == 200 and "SYMBOL" in r.text[:200]:
@@ -87,13 +81,14 @@ def get_all_nse_symbols():
         if not s.strip().upper().endswith(EXCLUDED_SUFFIXES)
     ]
     return ALL_SYMBOLS or sorted(list(set(clean_fallback)))
-    
+
 
 @app.route("/")
 def index():
     logger.info("Home page (index.html) loaded")
     return render_template("index.html")
-    # API endpoint to get logs as JSON
+
+
 @app.route("/api/logs")
 def api_logs():
     return jsonify({"logs": list(reversed(LOG_BUFFER))})
@@ -236,9 +231,6 @@ def api_export():
         download_name="NSE_Live_Screener.xlsx",
         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
-    
-
-
 
 
 def make_png(size):
@@ -263,13 +255,16 @@ def make_png(size):
     ihdr = struct.pack("!IIBBBBB", size, size, 8, 6, 0, 0, 0)
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
 
+
 @app.route("/icon-192.png")
 def icon_192():
     return Response(make_png(192), mimetype="image/png")
 
+
 @app.route("/icon-512.png")
 def icon_512():
     return Response(make_png(512), mimetype="image/png")
+
 
 @app.route("/manifest.json")
 def manifest():
@@ -300,10 +295,11 @@ def manifest():
     })
 
 
-
-
-WA_PHONE = "917695887258"
-WA_API_KEY = "MFZxwhSxKUa9"
+# ==========================================
+# LIFETIME FREE TELEGRAM BOT CONFIGURATION
+# ==========================================
+TG_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
+TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "YOUR_CHAT_ID_HERE")
 
 MIN_ALERT_PCT = 5.0
 MAX_ALERT_PCT = 7.0
@@ -311,36 +307,40 @@ ALERTED_TODAY = {}
 BAD_SYMBOLS = set()
 
 
-def send_whatsapp_alert(message):
+def send_telegram_alert(message):
     try:
-        base_url = "https://api." + "textmebot.com" + "/send.php"
+        url = f"https://telegram.org{TG_BOT_TOKEN}/sendMessage"
         payload = {
-            "recipient": WA_PHONE,
-            "apikey": WA_API_KEY,
-            "text": message,
+            "chat_id": TG_CHAT_ID,
+            "text": message[:4096],  # Telegram max message length is 4096 chars
+            "disable_web_page_preview": True,
         }
-        res = requests.post(base_url, data=payload, timeout=12)
-        time.sleep(5)
-        return res.text
+        res = requests.post(url, data=payload, timeout=12)
+        return res.json()
     except Exception as e:
-        return str(e)
-        
-        
-        
+        logger.error(f"Telegram alert failed: {e}")
+        return {"ok": False, "error": str(e)}
 
+
+# Alias so any existing calls continue to work seamlessly
+send_whatsapp_alert = send_telegram_alert
+
+
+@app.route("/api/test-tg", methods=["GET"])
 @app.route("/api/test-wa", methods=["GET"])
-def api_test_wa():
-    reply = send_whatsapp_alert("✅ Test Alert: Python + Vercel + WhatsApp connected!")
-    return jsonify({"status": "ok", "textmebot_reply": reply})
+def api_test_tg():
+    reply = send_telegram_alert("✅ Test Alert: Python + Vercel + Telegram Bot connected!")
+    return jsonify({"status": "ok", "telegram_reply": reply})
+
 
 BATCH_INDEX = 0
 BATCH_SIZE = 100
+
 
 @app.route("/api/check-alerts", methods=["GET"])
 def api_check_alerts():
     try:
         today_str = time.strftime("%Y-%m-%d")
-        all_syms = ALERT_WATCHLIST
         all_syms = [
             s.strip().upper()
             for s in ALERT_WATCHLIST
@@ -356,8 +356,6 @@ def api_check_alerts():
         tickers = [f"{s}.NS" for s in symbols]
         triggered = []
         alert_lines = []
-        # ... keep your existing yf.download and 5%–7% check loop below ...
-        
 
         df = yf.download(
             tickers,
@@ -405,7 +403,7 @@ def api_check_alerts():
 
         if alert_lines:
             msg = "🚨 NSE 5%–7% Gain Alerts:\n" + "\n".join(alert_lines)
-            send_whatsapp_alert(msg)
+            send_telegram_alert(msg)
 
         return jsonify({
             "status": "ok",
@@ -415,7 +413,6 @@ def api_check_alerts():
         })
     except Exception as err:
         return jsonify({"status": "error", "details": str(err)}), 200
-        
 
 
 @app.route("/api/check-news", methods=["GET"])
@@ -426,7 +423,7 @@ def api_check_news():
         messages, updates, debug = build_news_and_filings_alert(symbol=symbol, max_age_mins=mins)
 
         for msg in messages:
-            send_whatsapp_alert(msg)
+            send_telegram_alert(msg)
 
         return jsonify({
             "status": "ok",
@@ -439,13 +436,7 @@ def api_check_news():
         })
     except Exception as err:
         return jsonify({"status": "error", "details": str(err)}), 200
-        
-        
-    
-    
+
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000)
-
-
-            
