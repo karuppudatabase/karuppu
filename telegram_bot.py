@@ -26,9 +26,9 @@ IST = timezone(timedelta(hours=5, minutes=30))
 MIN_FALL_PCT = 60.0
 MAX_FALL_PCT = 90.0
 
-# Mandatory Gate 2: Strict Today Gain Range (+4.5% to +5.5%)
+# Mandatory Gate 2: Strict Today Gain Range (+4.5% to +10.5%)
 MIN_GAIN_PCT = 4.5
-MAX_GAIN_PCT = 5.5
+MAX_GAIN_PCT = 10.5
 
 # 1-minute cron-safe budget (48s safety buffer per cron tick so every 1-min hit checks cleanly & sends 1-by-1)
 MAX_CRON_SECONDS = 48
