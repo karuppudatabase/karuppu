@@ -27,10 +27,11 @@ MAX_FALL_PCT = 90.0
 
 # 5-minute overall budget (290s safety buffer) & bulk download chunk size
 MAX_SCAN_SECONDS = 290
-DOWNLOAD_CHUNK_SIZE = 250
+DOWNLOAD_CHUNK_SIZE = 200
 MAX_WORKERS = 12
 
-_IS_SCANNING = False
+# Timestamp-based lock (auto-expires after 300s so it never gets stuck permanently)
+_SCAN_STARTED_AT = 0.0
 
 HEADERS = {
     "User-Agent": (
@@ -42,39 +43,32 @@ HEADERS = {
 
 # Comprehensive Multi-Channel Indian Financial, Business TV, Wire & Exchange Feeds (42 Channels)
 INDIAN_NEWS_CHANNELS = [
-    # Economic Times (5 Feeds)
     ("Economic Times Markets", "https://economictimes." + "indiatimes.com" + "/markets/stocks/rssfeeds/2146842.cms"),
     ("Economic Times Earnings", "https://economictimes." + "indiatimes.com" + "/markets/stocks/earnings/rssfeeds/2146846.cms"),
     ("Economic Times Filings", "https://economictimes." + "indiatimes.com" + "/markets/stocks/announcements/rssfeeds/2146843.cms"),
     ("Economic Times Top News", "https://economictimes." + "indiatimes.com" + "/rssfeedstopstories.cms"),
     ("Economic Times Industry", "https://economictimes." + "indiatimes.com" + "/industry/rssfeeds/13352306.cms"),
-    # Moneycontrol (6 Feeds)
     ("Moneycontrol Market Reports", "https://www." + "moneycontrol.com" + "/rss/marketreports.xml"),
     ("Moneycontrol Announcements", "https://www." + "moneycontrol.com" + "/rss/announcements.xml"),
     ("Moneycontrol Business", "https://www." + "moneycontrol.com" + "/rss/business.xml"),
     ("Moneycontrol Latest News", "https://www." + "moneycontrol.com" + "/rss/latestnews.xml"),
     ("Moneycontrol Results", "https://www." + "moneycontrol.com" + "/rss/results.xml"),
     ("Moneycontrol Buzzing Stocks", "https://www." + "moneycontrol.com" + "/rss/buzzingstocks.xml"),
-    # LiveMint (4 Feeds)
     ("LiveMint Markets", "https://www." + "livemint.com" + "/rss/markets"),
     ("LiveMint Companies", "https://www." + "livemint.com" + "/rss/companies"),
     ("LiveMint Money", "https://www." + "livemint.com" + "/rss/money"),
     ("LiveMint Industry", "https://www." + "livemint.com" + "/rss/industry"),
-    # Business Standard (4 Feeds)
     ("Business Standard Markets", "https://www." + "business-standard.com" + "/rss/markets-106.rss"),
     ("Business Standard Companies", "https://www." + "business-standard.com" + "/rss/companies-101.rss"),
     ("Business Standard Finance", "https://www." + "business-standard.com" + "/rss/finance-103.rss"),
     ("Business Standard Latest", "https://www." + "business-standard.com" + "/rss/latest.rss"),
-    # Financial Express (3 Feeds)
     ("Financial Express Market", "https://www." + "financialexpress.com" + "/market/feed/"),
     ("Financial Express Business", "https://www." + "financialexpress.com" + "/business/feed/"),
     ("Financial Express Industry", "https://www." + "financialexpress.com" + "/industry/feed/"),
-    # The Hindu BusinessLine & The Hindu (4 Feeds)
     ("Hindu BusinessLine Markets", "https://www." + "thehindubusinessline.com" + "/markets/feeder/default.rss"),
     ("Hindu BusinessLine Stocks", "https://www." + "thehindubusinessline.com" + "/markets/stock-markets/feeder/default.rss"),
     ("Hindu BusinessLine Companies", "https://www." + "thehindubusinessline.com" + "/companies/feeder/default.rss"),
     ("The Hindu Business", "https://www." + "thehindu.com" + "/business/feeder/default.rss"),
-    # TV & Digital Business Channels (8 Feeds)
     ("CNBC TV18 Market", "https://www." + "cnbctv18.com" + "/commonfeeds/v1/cne/rss/market.xml"),
     ("CNBC TV18 Business", "https://www." + "cnbctv18.com" + "/commonfeeds/v1/cne/rss/business.xml"),
     ("NDTV Profit Markets", "https://www." + "ndtvprofit.com" + "/stories.rss"),
@@ -83,19 +77,16 @@ INDIAN_NEWS_CHANNELS = [
     ("Business Today Markets", "https://www." + "businesstoday.in" + "/rssfeeds/?id=0,1"),
     ("News18 Business", "https://www." + "news18.com" + "/commonfeeds/v1/eng/rss/business.xml"),
     ("Firstpost Business", "https://www." + "firstpost.com" + "/commonfeeds/v1/mfp/rss/business.xml"),
-    # National News & Wire Channels (4 Feeds)
     ("Times of India Business", "https://timesofindia." + "indiatimes.com" + "/rssfeeds/1898055.cms"),
     ("Indian Express Business", "https://" + "indianexpress.com" + "/section/business/feed/"),
     ("Hindustan Times Business", "https://www." + "hindustantimes.com" + "/feeds/rss/business/rssfeed.xml"),
     ("India Today Business", "https://www." + "indiatoday.in" + "/rss/1206513"),
-    # Dedicated Stock Market Portals & Official Exchange/Regulator Feeds (4 Feeds)
     ("Investing.com India News", "https://in." + "investing.com" + "/rss/news.rss"),
     ("Goodreturns Market News", "https://www." + "goodreturns.in" + "/rss/feeds/business-news-fb.xml"),
     ("NSE Corporate Filings", "https://nsearchives." + "nseindia.com" + "/content/RSS/Online_announcements.xml"),
     ("SEBI Regulatory Updates", "https://www." + "sebi.gov.in" + "/sebirss.xml"),
 ]
 
-# Multi-Channel Google News Queries (No time restriction — checks all available news)
 GOOGLE_NEWS_CHANNEL_QUERIES = [
     '"{sym}" NSE OR BSE share OR stock',
     '"{sym}" order OR dividend OR profit OR approval OR contract',
@@ -131,8 +122,43 @@ BAD_NEWS_KEYWORDS = (
 )
 
 
+def _normalize_symbols(raw_syms):
+    clean_list = []
+    seen = set()
+    for item in raw_syms or []:
+        if isinstance(item, dict):
+            s = str(item.get("symbol") or item.get("SYMBOL") or item.get("sym") or "").strip().upper()
+        else:
+            s = str(item).strip().upper()
+        if s.endswith(".NS"):
+            s = s[:-3]
+        if s and s not in seen:
+            seen.add(s)
+            clean_list.append(s)
+    return clean_list
+
+
+def _extract_ticker_df(bulk_df, ticker, chunk_len):
+    if bulk_df is None or getattr(bulk_df, "empty", True):
+        return None
+    if chunk_len == 1 and not hasattr(bulk_df.columns, "levels"):
+        return bulk_df
+    try:
+        if hasattr(bulk_df.columns, "levels"):
+            lvl0 = bulk_df.columns.get_level_values(0)
+            if ticker in lvl0:
+                return bulk_df[ticker]
+            lvl1 = bulk_df.columns.get_level_values(1)
+            if ticker in lvl1:
+                return bulk_df.xs(ticker, axis=1, level=1)
+        elif ticker in bulk_df:
+            return bulk_df[ticker]
+    except Exception:
+        pass
+    return None
+
+
 def _is_good_news(title: str) -> bool:
-    """Returns True only if the headline reflects positive/good news and no negative triggers."""
     upper = title.upper()
     if any(bad in upper for bad in BAD_NEWS_KEYWORDS):
         return False
@@ -140,13 +166,11 @@ def _is_good_news(title: str) -> bool:
 
 
 def _symbol_in_text(sym: str, upper_text: str) -> bool:
-    """Matches exact symbol token in headline to avoid false substring hits."""
     pattern = r"(?<![A-Z0-9])" + re.escape(sym.upper()) + r"(?![A-Z0-9])"
     return bool(re.search(pattern, upper_text))
 
 
 def _fetch_channel_items(channel_name, feed_url):
-    """Fetches a single RSS news channel with NO time restriction."""
     items_out = []
     try:
         res = requests.get(feed_url, headers=HEADERS, timeout=6)
@@ -178,7 +202,6 @@ def _fetch_channel_items(channel_name, feed_url):
 
 
 def _prefetch_all_news_channels():
-    """Fetches all 42 Indian financial news channels & exchange feeds in parallel (no time limit)."""
     all_items = []
     active_channels = set()
 
@@ -219,7 +242,6 @@ def _tg_api(method, payload=None):
 
 
 def _get_alerted_from_telegram():
-    """Reads today's already-hit stocks from the pinned Telegram message."""
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
     symbols = []
     seen = set()
@@ -232,7 +254,7 @@ def _get_alerted_from_telegram():
         time.sleep(0.3)
 
     if chat_info is None:
-        return None, None
+        return [], None
 
     pinned = chat_info.get("pinned_message") or {}
     pinned_text = pinned.get("text") or ""
@@ -251,7 +273,6 @@ def _get_alerted_from_telegram():
 
 
 def _sync_alerted_to_telegram(symbols_list, pinned_id=None):
-    """Updates the single pinned Telegram message in-place so hit stocks never repeat."""
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
     ordered_syms = list(dict.fromkeys(symbols_list))
     joined = ", ".join(ordered_syms) if ordered_syms else "None"
@@ -321,12 +342,6 @@ def _get_nifty_regime():
 
 
 def _evaluate_step1_from_daily_df(daily_df, current_price):
-    """
-    STEP 1 GATE (All-time history check with no price cap):
-    1. Listing Price -> All-Time High (Peak)
-    2. All-Time High -> Lowest Post-Peak Low
-    3. Checks if Peak-to-Low drop is between -50% and -90%.
-    """
     try:
         valid = daily_df[
             (daily_df["High"] > 0) & (daily_df["Low"] > 0) & (daily_df["Close"] > 0)
@@ -394,10 +409,6 @@ def _evaluate_step1_from_daily_df(daily_df, current_price):
 
 
 def _check_step2_good_news_anytime(sym, prefetched_channel_items=None):
-    """
-    STEP 2 GATE: Extracts GOOD NEWS across all 42 Indian news channels,
-    NSE/SEBI filings, and multi-query Google News RSS with NO time restriction.
-    """
     nse_host = "https://www." + "nseindia.com" + "/get-quotes/equity?symbol="
     nse_url = f"{nse_host}{urllib.parse.quote(sym)}"
 
@@ -405,7 +416,6 @@ def _check_step2_good_news_anytime(sym, prefetched_channel_items=None):
     seen_titles = set()
     matched_channels = []
 
-    # 1. Check all 42 pre-fetched Indian Financial News Channels & Exchange Feeds (no date limit)
     for art in prefetched_channel_items or []:
         if not _symbol_in_text(sym, art["upper_title"]):
             continue
@@ -436,7 +446,6 @@ def _check_step2_good_news_anytime(sym, prefetched_channel_items=None):
         if len(matched_headlines) >= 4:
             break
 
-    # 2. Check Multi-Query Google News RSS (no date limit) if fewer than 4 found
     if len(matched_headlines) < 4:
         rss_host = "https://news." + "google.com" + "/rss/search?q="
         for q_template in GOOGLE_NEWS_CHANNEL_QUERIES:
@@ -507,7 +516,6 @@ def _check_step2_good_news_anytime(sym, prefetched_channel_items=None):
             except Exception:
                 continue
 
-    # 3. Fallback to nse_alerts.py corporate events & filings helper (wide window, no time restriction)
     if not matched_headlines:
         try:
             _, updates, _ = build_news_and_filings_alert(symbol=sym, max_age_mins=525600)
@@ -547,9 +555,6 @@ def _calc_wilder_rsi(closes, period=14):
 
 
 def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_channel_items):
-    """
-    Runs Step 2 (Unrestricted-Time Multi-Channel Good News Check) and Step 3 (Display-only State Build).
-    """
     has_news, news_str, matched_channels = _check_step2_good_news_anytime(
         sym, prefetched_channel_items=prefetched_channel_items
     )
@@ -630,7 +635,6 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
         avg_20d_vol = float(valid_daily["Volume"].tail(20).mean()) if len(valid_daily) >= 2 else 0
         rvol = round(tot_vol / avg_20d_vol, 1) if avg_20d_vol > 0 else 1.0
 
-    # 1. Day High Proximity State
     diff_rs = round(price - day_high, 2)
     diff_pct = round(((price - day_high) / day_high) * 100, 2) if day_high else 0.0
     states.append(f"    • Day High Dist: {diff_pct}% (₹{diff_rs})")
@@ -640,20 +644,16 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
     high_hint = "🟢 HIGH" if pos_in_range >= 75 else "🟢"
     low_hint = "🔴 LOW" if pos_in_range <= 25 else "🔴"
 
-    # 2. VWAP State
     states.append(f"    • VWAP State: {vwap_state} (₹{vwap} | {vwap_diff:+.2f}%)")
 
-    # 3. Volume Flow State
     buy_hint = "🟢 HIGH" if buy_pct >= sell_pct else "🔴 LOW"
     sell_hint = "🟢 HIGH" if sell_pct > buy_pct else "🔴 LOW"
     states.append(
         f"    • Volume Flow: {buy_pct}% Buy / {sell_pct}% Sell (Turnover: ₹{total_turnover_cr} Cr)"
     )
 
-    # 4. Relative Volume State
     states.append(f"    • Relative Vol: {rvol}x vs Prior Avg")
 
-    # 5. 50 & 200 DMA State
     closes = valid_daily["Close"].dropna()
     if len(closes) >= 50:
         dma50 = round(float(closes.tail(50).mean()), 2)
@@ -667,7 +667,6 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
     else:
         states.append("    • DMA State: Data Limited")
 
-    # 6. 14D Wilder RSI State
     if len(closes) >= 15:
         rsi = _calc_wilder_rsi(closes, 14)
         rsi_tag = "Overbought" if rsi > 70 else ("Oversold" if rsi < 30 else "Neutral/Momentum")
@@ -675,7 +674,6 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
     else:
         states.append("    • 14D RSI: N/A")
 
-    # 7. Market Cap State
     try:
         mcap_raw = getattr(tkr.fast_info, "market_cap", 0) or 0
         mcap_cr = round(mcap_raw / 1e7, 1)
@@ -683,7 +681,6 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
         mcap_cr = 0
     states.append(f"    • Market Cap: ₹{mcap_cr:,.1f} Cr")
 
-    # 8. 52-Week High/Low State
     hist_1y = valid_daily.tail(252)
     if not hist_1y.empty:
         high_52w = round(float(hist_1y["High"].max()), 2)
@@ -713,39 +710,43 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
 
 
 def run_price_gain_scanner():
-    global _IS_SCANNING
+    global _SCAN_STARTED_AT
 
-    if _IS_SCANNING:
+    now_epoch = time.time()
+    # Auto-expire any stale lock older than 300s (in case Vercel killed the previous worker mid-run)
+    if _SCAN_STARTED_AT > 0 and (now_epoch - _SCAN_STARTED_AT) < 300:
+        elapsed_so_far = round(now_epoch - _SCAN_STARTED_AT, 1)
         return {
             "status": "skipped",
-            "reason": "Full NSE scan is already running in progress.",
+            "reason": f"Full NSE scan is currently running ({elapsed_so_far}s elapsed, auto-resets at 300s).",
         }
 
-    _IS_SCANNING = True
-    scan_start = time.time()
+    _SCAN_STARTED_AT = now_epoch
+    scan_start = now_epoch
     now_ist = datetime.now(IST)
 
     try:
-        all_syms = get_all_nse_symbols()
-        alerted_list, pinned_id = _get_alerted_from_telegram()
-        if alerted_list is None:
+        raw_syms = get_all_nse_symbols()
+        all_syms = _normalize_symbols(raw_syms)
+
+        if not all_syms:
             return {
-                "status": "skipped",
-                "reason": "Telegram API unreachable; skipped to protect duplicate guard.",
+                "status": "error",
+                "reason": "get_all_nse_symbols() returned 0 symbols.",
             }
 
+        alerted_list, pinned_id = _get_alerted_from_telegram()
         already_alerted = set(alerted_list)
         nifty_banner = _get_nifty_regime()
 
-        # Pre-fetch all 42 Indian financial news channels & exchange feeds once upfront (no time limit)
         prefetched_channel_items, active_channels = _prefetch_all_news_channels()
 
         pending_syms = [s for s in all_syms if s not in already_alerted]
 
         step1_candidates = []
         scanned_count = 0
+        stocks_with_data = 0
 
-        # PHASE 1: Scan ALL NSE stocks (no batch slice, no price restriction)
         for i in range(0, len(pending_syms), DOWNLOAD_CHUNK_SIZE):
             if time.time() - scan_start > MAX_SCAN_SECONDS * 0.70:
                 logger.warning("Reached 70% time budget during historical download; moving to Phase 2.")
@@ -771,11 +772,15 @@ def run_price_gain_scanner():
                 scanned_count += 1
                 ticker = f"{sym}.NS"
                 try:
-                    sub = bulk_df[ticker] if len(chunk) > 1 else bulk_df
+                    sub = _extract_ticker_df(bulk_df, ticker, len(chunk))
+                    if sub is None or sub.empty or "Close" not in sub:
+                        continue
+
                     sub = sub.dropna(subset=["Close"])
                     if sub.empty:
                         continue
 
+                    stocks_with_data += 1
                     current_price = round(float(sub["Close"].iloc[-1]), 2)
                     if current_price <= 0:
                         continue
@@ -790,7 +795,6 @@ def run_price_gain_scanner():
                 except Exception:
                     continue
 
-        # PHASE 2: Parallel Step 2 (Unrestricted Good News Check) & Step 3 (State Build)
         triggered = []
         alert_blocks = []
 
@@ -820,7 +824,7 @@ def run_price_gain_scanner():
                             continue
 
                         fresh_list, fresh_pinned_id = _get_alerted_from_telegram()
-                        if fresh_list is not None:
+                        if fresh_list:
                             pinned_id = fresh_pinned_id or pinned_id
                             if sym in fresh_list:
                                 already_alerted.update(fresh_list)
@@ -879,9 +883,10 @@ def run_price_gain_scanner():
             "news_items_extracted": len(prefetched_channel_items),
             "total_nse_symbols": len(all_syms),
             "symbols_scanned": scanned_count,
+            "stocks_with_valid_data": stocks_with_data,
             "step1_deep_fall_matches": len(step1_candidates),
             "new_alerts_sent": triggered,
             "total_alerted_today": len(alerted_list),
         }
     finally:
-        _IS_SCANNING = False
+        _SCAN_STARTED_AT = 0.0
