@@ -183,7 +183,6 @@ def _is_today_or_yesterday(dt_ist, today_date, yesterday_date):
 
 
 def _fetch_channel_items(channel_name, feed_url, today_date, yesterday_date):
-    """Fetches a single RSS channel and keeps ONLY Today & Yesterday (IST) headlines."""
     items_out = []
     try:
         res = requests.get(feed_url, headers=HEADERS, timeout=5)
@@ -358,11 +357,6 @@ def _get_nifty_regime():
 
 
 def _evaluate_step1_from_daily_df(daily_df, current_price):
-    """
-    ORDER 1 (MANDATORY GATE):
-    1. Today Gain must be strictly between +4.5% and +5.5%.
-    2. Listing Price -> All-Time High (Peak) -> Lowest Post-Peak Low must be -60% to -90%.
-    """
     try:
         valid = daily_df[
             (daily_df["High"] > 0) & (daily_df["Low"] > 0) & (daily_df["Close"] > 0)
@@ -370,7 +364,6 @@ def _evaluate_step1_from_daily_df(daily_df, current_price):
         if len(valid) < 2:
             return False, 0.0, 0.0, "", valid
 
-        # Strict Today Percentage Check (+4.5% to +5.5%)
         prev_close = float(valid["Close"].iloc[-2])
         pct_today = round(((current_price - prev_close) / prev_close) * 100, 2) if prev_close > 0 else 0.0
         if not (MIN_GAIN_PCT <= pct_today <= MAX_GAIN_PCT):
@@ -415,7 +408,6 @@ def _evaluate_step1_from_daily_df(daily_df, current_price):
             round((drop_rs / peak_high) * 100, 2) if peak_high > 0 else 0.0
         )
 
-        # Enforce -60% to -90% drop
         if not (MIN_FALL_PCT <= peak_to_low_fall_pct <= MAX_FALL_PCT):
             return False, peak_to_low_fall_pct, pct_today, "", valid
 
@@ -435,19 +427,13 @@ def _evaluate_step1_from_daily_df(daily_df, current_price):
         line3 = (
             f"  📍 <b>Live Price vs Post-High Low:</b> ₹{current_price:,.2f} ({recovery_from_low_pct:+.1f}% from that low)"
         )
-        summary = "
-".join([line1, line2, line3])
+        summary = "\n".join([line1, line2, line3])
         return True, peak_to_low_fall_pct, pct_today, summary, valid
     except Exception:
         return False, 0.0, 0.0, "", daily_df
 
 
 def _check_step2_good_news_today_or_yesterday(sym, prefetched_channel_items=None):
-    """
-    ORDER 2 (MANDATORY GATE):
-    Shows ONLY stocks that have GOOD NEWS from TODAY or YESTERDAY (IST).
-    Any stock without Today or Yesterday news is skipped immediately.
-    """
     now_ist = datetime.now(IST)
     today_date = now_ist.date()
     yesterday_date = today_date - timedelta(days=1)
@@ -459,7 +445,6 @@ def _check_step2_good_news_today_or_yesterday(sym, prefetched_channel_items=None
     seen_titles = set()
     matched_channels = []
 
-    # 1. Check all 42 pre-fetched Indian Financial News Channels (Today & Yesterday IST only)
     for art in prefetched_channel_items or []:
         dt_ist = art.get("dt_ist")
         if not _is_today_or_yesterday(dt_ist, today_date, yesterday_date):
@@ -490,7 +475,6 @@ def _check_step2_good_news_today_or_yesterday(sym, prefetched_channel_items=None
         if len(matched_headlines) >= 4:
             break
 
-    # 2. Check Multi-Query Google News RSS (Today & Yesterday IST only)
     if len(matched_headlines) < 4:
         rss_host = "https://news." + "google.com" + "/rss/search?q="
         for q_template in GOOGLE_NEWS_CHANNEL_QUERIES:
@@ -566,7 +550,6 @@ def _check_step2_good_news_today_or_yesterday(sym, prefetched_channel_items=None
             except Exception:
                 continue
 
-    # 3. Fallback to nse_alerts.py corporate events & filings helper (Today & Yesterday IST only)
     if not matched_headlines:
         try:
             _, updates, _ = build_news_and_filings_alert(symbol=sym, max_age_mins=2880)
@@ -597,9 +580,7 @@ def _check_step2_good_news_today_or_yesterday(sym, prefetched_channel_items=None
     if not matched_headlines:
         return False, "", []
 
-    joined_news = "
-    ".join(matched_headlines) + f'
-    🔗 <a href="{nse_url}">NSE Live Quote</a>'
+    joined_news = "\n    ".join(matched_headlines) + f'\n    🔗 <a href="{nse_url}">NSE Live Quote</a>'
     return True, joined_news, matched_channels
 
 
@@ -614,10 +595,6 @@ def _calc_wilder_rsi(closes, period=14):
 
 
 def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_channel_items):
-    """
-    Runs Order 2 (Today & Yesterday Good News Check), verifies live +4.5% to +5.5% gain,
-    and builds Order 3 (Display-Only State).
-    """
     has_news, news_str, matched_channels = _check_step2_good_news_today_or_yesterday(
         sym, prefetched_channel_items=prefetched_channel_items
     )
@@ -657,7 +634,6 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
             day_high = round(float(latest_day["High"].max()), 2)
             day_low = round(float(latest_day["Low"].min()), 2)
 
-        # Re-verify strict +4.5% to +5.5% gain against live 1-minute price
         pct_today = round(((price - prev_close) / prev_close) * 100, 2) if prev_close else 0.0
         if not (MIN_GAIN_PCT <= pct_today <= MAX_GAIN_PCT):
             return None
@@ -712,7 +688,6 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
         avg_20d_vol = float(valid_daily["Volume"].tail(20).mean()) if len(valid_daily) >= 2 else 0
         rvol = round(tot_vol / avg_20d_vol, 1) if avg_20d_vol > 0 else 1.0
 
-    # 1. Day High Proximity State + Red/Green/Yellow Indication
     diff_rs = round(price - day_high, 2)
     diff_pct = round(((price - day_high) / day_high) * 100, 2) if day_high else 0.0
     if abs(diff_pct) <= 1.5:
@@ -728,7 +703,6 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
     high_hint = "🟢 HIGH" if pos_in_range >= 75 else "🟢"
     low_hint = "🔴 LOW" if pos_in_range <= 25 else "🔴"
 
-    # 2. VWAP State + Red/Green/Yellow Indication
     if price > vwap:
         vwap_ind = "🟢"
     elif price == vwap:
@@ -737,7 +711,6 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
         vwap_ind = "🔴"
     states.append(f"    {vwap_ind} VWAP State: {vwap_state} (₹{vwap} | {vwap_diff:+.2f}%)")
 
-    # 3. Volume Flow State + Red/Green/Yellow Indication
     buy_hint = "🟢 HIGH" if buy_pct >= sell_pct else "🔴 LOW"
     sell_hint = "🟢 HIGH" if sell_pct > buy_pct else "🔴 LOW"
     if buy_pct >= 60:
@@ -750,7 +723,6 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
         f"    {vol_ind} Volume Flow: {buy_pct}% Buy / {sell_pct}% Sell (Turnover: ₹{total_turnover_cr} Cr)"
     )
 
-    # 4. Relative Volume State + Red/Green/Yellow Indication
     if rvol >= 1.5:
         rvol_ind = "🟢"
     elif rvol >= 0.8:
@@ -759,7 +731,6 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
         rvol_ind = "🔴"
     states.append(f"    {rvol_ind} Relative Vol: {rvol}x vs Prior Avg")
 
-    # 5. 50 & 200 DMA State + Red/Green/Yellow Indication
     closes = valid_daily["Close"].dropna()
     if len(closes) >= 50:
         dma50 = round(float(closes.tail(50).mean()), 2)
@@ -777,7 +748,6 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
     else:
         states.append("    🟡 DMA State: Data Limited")
 
-    # 6. 14D Wilder RSI State + Red/Green/Yellow Indication
     if len(closes) >= 15:
         rsi = _calc_wilder_rsi(closes, 14)
         if 50 <= rsi <= 70:
@@ -796,7 +766,6 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
     else:
         states.append("    🟡 14D RSI: N/A")
 
-    # 7. Market Cap State + Red/Green/Yellow Indication
     try:
         mcap_raw = getattr(tkr.fast_info, "market_cap", 0) or 0
         mcap_cr = round(mcap_raw / 1e7, 1)
@@ -810,7 +779,6 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
         mcap_ind = "🔴"
     states.append(f"    {mcap_ind} Market Cap: ₹{mcap_cr:,.1f} Cr")
 
-    # 8. 52-Week High/Low State + Red/Green/Yellow Indication
     hist_1y = valid_daily.tail(252)
     if not hist_1y.empty:
         high_52w = round(float(hist_1y["High"].max()), 2)
@@ -826,8 +794,7 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
 
     live_ind = "🟢" if pct_today >= 0 else "🔴"
 
-    block = "
-".join([
+    block = "\n".join([
         f"🔻 <b>[-{fall_pct}% Low]</b> | {live_ind} <b>Live Price: ₹{price:,.2f}</b> ({pct_today:+.2f}% today)",
         listing_summary,
         f"• <b>{sym}</b> ({pct_today:+.2f}% today) | Live: ₹{price:,.2f}",
@@ -981,9 +948,7 @@ def run_price_gain_scanner():
                         _sync_alerted_to_telegram(alerted_list, pinned_id=pinned_id)
 
                         single_msg = (
-                            f"📉 <b>Alert #{len(alerted_list)} Today ({len(active_channels)} News Channels)</b> | {nifty_banner}
-
-"
+                            f"📉 <b>Alert #{len(alerted_list)} Today ({len(active_channels)} News Channels)</b> | {nifty_banner}\n\n"
                             f"{res['block']}"
                         )
                         send_telegram_alert(single_msg)
