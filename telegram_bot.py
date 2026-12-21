@@ -403,14 +403,17 @@ def _evaluate_step1_from_daily_df(daily_df, current_price):
             else 0.0
         )
 
-        summary = (
+        line1 = (
             f"  ✅ <b>Step 1 Pass (Peak → Post-High Low):</b> ₹{peak_high:,.2f} → ₹{post_peak_low:,.2f} ({low_date}) "
-            f"[<b>-{peak_to_low_fall_pct}%</b> | -₹{drop_rs:,.2f}]
-"
-            f"  🏛️ <b>Listing → Peak:</b> ₹{init_price:,.2f} ({list_date}) → ₹{peak_high:,.2f} ({peak_date}) [+{rise_from_list_pct}%]
-"
+            f"[<b>-{peak_to_low_fall_pct}%</b> | -₹{drop_rs:,.2f}]"
+        )
+        line2 = (
+            f"  🏛️ <b>Listing → Peak:</b> ₹{init_price:,.2f} ({list_date}) → ₹{peak_high:,.2f} ({peak_date}) [+{rise_from_list_pct}%]"
+        )
+        line3 = (
             f"  📍 <b>Live Price vs Post-High Low:</b> ₹{current_price:,.2f} ({recovery_from_low_pct:+.1f}% from that low)"
         )
+        summary = "\n".join([line1, line2, line3])
         return True, peak_to_low_fall_pct, summary, valid
     except Exception:
         return False, 0.0, "", daily_df
@@ -553,9 +556,7 @@ def _check_step2_good_news_anytime(sym, prefetched_channel_items=None):
     if not matched_headlines:
         return False, "", []
 
-    joined_news = "
-    ".join(matched_headlines) + f'
-    🔗 <a href="{nse_url}">NSE Live Quote</a>'
+    joined_news = "\n    ".join(matched_headlines) + f'\n    🔗 <a href="{nse_url}">NSE Live Quote</a>'
     return True, joined_news, matched_channels
 
 
@@ -572,10 +573,6 @@ def _calc_wilder_rsi(closes, period=14):
 def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_channel_items):
     """
     Runs Order 2 (Good News Check) and Order 3 (Display-Only Remaining State with Status Indications).
-    Formats Telegram card strictly in your requested order:
-      1st: -60% to -90% Low Drop
-      2nd: Stock Name & Good News
-      3rd: Remaining Current Stock State (with full status indications)
     """
     has_news, news_str, matched_channels = _check_step2_good_news_anytime(
         sym, prefetched_channel_items=prefetched_channel_items
@@ -657,7 +654,7 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
         avg_20d_vol = float(valid_daily["Volume"].tail(20).mean()) if len(valid_daily) >= 2 else 0
         rvol = round(tot_vol / avg_20d_vol, 1) if avg_20d_vol > 0 else 1.0
 
-    # 1. Day High Proximity State + Indication
+    # 1. Day High Proximity State
     diff_rs = round(price - day_high, 2)
     diff_pct = round(((price - day_high) / day_high) * 100, 2) if day_high else 0.0
     states.append(f"    • Day High Dist: {diff_pct}% (₹{diff_rs})")
@@ -667,20 +664,20 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
     high_hint = "🟢 HIGH" if pos_in_range >= 75 else "🟢"
     low_hint = "🔴 LOW" if pos_in_range <= 25 else "🔴"
 
-    # 2. VWAP State + Indication
+    # 2. VWAP State
     states.append(f"    • VWAP State: {vwap_state} (₹{vwap} | {vwap_diff:+.2f}%)")
 
-    # 3. Volume Flow State + Indication
+    # 3. Volume Flow State
     buy_hint = "🟢 HIGH" if buy_pct >= sell_pct else "🔴 LOW"
     sell_hint = "🟢 HIGH" if sell_pct > buy_pct else "🔴 LOW"
     states.append(
         f"    • Volume Flow: {buy_pct}% Buy / {sell_pct}% Sell (Turnover: ₹{total_turnover_cr} Cr)"
     )
 
-    # 4. Relative Volume State + Indication
+    # 4. Relative Volume State
     states.append(f"    • Relative Vol: {rvol}x vs Prior Avg")
 
-    # 5. 50 & 200 DMA State + Indication
+    # 5. 50 & 200 DMA State
     closes = valid_daily["Close"].dropna()
     if len(closes) >= 50:
         dma50 = round(float(closes.tail(50).mean()), 2)
@@ -694,7 +691,7 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
     else:
         states.append("    • DMA State: Data Limited")
 
-    # 6. 14D Wilder RSI State + Indication
+    # 6. 14D Wilder RSI State
     if len(closes) >= 15:
         rsi = _calc_wilder_rsi(closes, 14)
         rsi_tag = "Overbought" if rsi > 70 else ("Oversold" if rsi < 30 else "Neutral/Momentum")
@@ -710,7 +707,7 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
         mcap_cr = 0
     states.append(f"    • Market Cap: ₹{mcap_cr:,.1f} Cr")
 
-    # 8. 52-Week High/Low State + Indication
+    # 8. 52-Week High/Low State
     hist_1y = valid_daily.tail(252)
     if not hist_1y.empty:
         high_52w = round(float(hist_1y["High"].max()), 2)
@@ -720,31 +717,18 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
 
     pct_today = round(((price - prev_close) / prev_close) * 100, 2) if prev_close else 0.0
 
-    # Strict Order with Complete Status Indications:
-    # 1st: -60% to -90% Low Drop Summary
-    # 2nd: Stock Name + Good News
-    # 3rd: Remaining Current Stock State (Display Only + Indications)
-    block = (
-        f"🔻 <b>[-{fall_pct}% Low]</b>
-"
-        f"{listing_summary}
-"
-        f"• <b>{sym}</b> ({pct_today:+.2f}% today) | Live: ₹{price}
-"
-        f"  ✅ <b>Step 2 Pass ({len(matched_channels)} Good News Channel(s) - All Time):</b>
-    {news_str}
-"
-        f"  {high_hint} Today High: ₹{day_high} | {low_hint} Today Low: ₹{day_low}
-"
-        f"  {buy_hint} Buy Vol: {int(green_vol):,} ({buy_pct}%) | Val: ₹{buy_val_cr} Cr
-"
-        f"  {sell_hint} Sell Vol: {int(red_vol):,} ({sell_pct}%) | Val: ₹{sell_val_cr} Cr
-"
-        "  📊 <b>Current Stock State (Display Only):</b>
-"
-        + "
-".join(states)
-    )
+    block = "\n".join([
+        f"🔻 <b>[-{fall_pct}% Low]</b>",
+        listing_summary,
+        f"• <b>{sym}</b> ({pct_today:+.2f}% today) | Live: ₹{price}",
+        f"  ✅ <b>Step 2 Pass ({len(matched_channels)} Good News Channel(s) - All Time):</b>",
+        f"    {news_str}",
+        f"  {high_hint} Today High: ₹{day_high} | {low_hint} Today Low: ₹{day_low}",
+        f"  {buy_hint} Buy Vol: {int(green_vol):,} ({buy_pct}%) | Val: ₹{buy_val_cr} Cr",
+        f"  {sell_hint} Sell Vol: {int(red_vol):,} ({sell_pct}%) | Val: ₹{sell_val_cr} Cr",
+        "  📊 <b>Current Stock State (Display Only):</b>",
+        *states,
+    ])
     return {
         "symbol": sym,
         "fall_pct": fall_pct,
@@ -897,7 +881,6 @@ def run_price_gain_scanner():
                         continue
 
         if alert_blocks:
-            # Sort strictly from deepest drop (-90%) down to -60%
             alert_blocks.sort(key=lambda x: x[0], reverse=True)
             triggered.sort(
                 key=lambda x: float(x["peak_to_low_fall"].strip("-%")), reverse=True
@@ -905,24 +888,17 @@ def run_price_gain_scanner():
 
             header = (
                 f"📉 <b>Full NSE Scan ({len(active_channels)} Active News Channels): "
-                f"Peak-to-Low (-60% to -90%) + Good News (+{len(alert_blocks)} New | Total Today: {len(alerted_list)})</b>
-"
-                f"{nifty_banner}
-
-"
+                f"Peak-to-Low (-60% to -90%) + Good News (+{len(alert_blocks)} New | Total Today: {len(alerted_list)})</b>\n"
+                f"{nifty_banner}\n\n"
             )
             current_msg = header
             for _, block in alert_blocks:
                 if len(current_msg) + len(block) + 2 > 3000:
                     send_telegram_alert(current_msg.strip())
                     time.sleep(0.4)
-                    current_msg = block + "
-
-"
+                    current_msg = block + "\n\n"
                 else:
-                    current_msg += block + "
-
-"
+                    current_msg += block + "\n\n"
             if current_msg.strip():
                 send_telegram_alert(current_msg.strip())
 
