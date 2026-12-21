@@ -21,8 +21,8 @@ TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
-# Step 1: Mandatory Drawdown Range (-50% to -90% from All-Time High to Post-High Low)
-MIN_FALL_PCT = 50.0
+# Step 1: Mandatory Drawdown Range (-60% to -90% from All-Time High to Post-High Low)
+MIN_FALL_PCT = 60.0
 MAX_FALL_PCT = 90.0
 
 # 5-minute overall budget (290s safety buffer) & bulk download chunk size
@@ -30,7 +30,7 @@ MAX_SCAN_SECONDS = 290
 DOWNLOAD_CHUNK_SIZE = 200
 MAX_WORKERS = 12
 
-# Timestamp-based lock (auto-expires after 300s so it never gets stuck permanently)
+# Timestamp-based lock (auto-expires after 300s)
 _SCAN_STARTED_AT = 0.0
 
 HEADERS = {
@@ -342,6 +342,11 @@ def _get_nifty_regime():
 
 
 def _evaluate_step1_from_daily_df(daily_df, current_price):
+    """
+    ORDER 1 (MANDATORY GATE):
+    Checks Listing Price -> All-Time High (Peak) -> Lowest Post-Peak Low.
+    Must be between -60% and -90% down from Peak.
+    """
     try:
         valid = daily_df[
             (daily_df["High"] > 0) & (daily_df["Low"] > 0) & (daily_df["Close"] > 0)
@@ -388,6 +393,7 @@ def _evaluate_step1_from_daily_df(daily_df, current_price):
             round((drop_rs / peak_high) * 100, 2) if peak_high > 0 else 0.0
         )
 
+        # Enforce Order 1: -60% to -90% drop
         if not (MIN_FALL_PCT <= peak_to_low_fall_pct <= MAX_FALL_PCT):
             return False, peak_to_low_fall_pct, "", valid
 
@@ -398,9 +404,11 @@ def _evaluate_step1_from_daily_df(daily_df, current_price):
         )
 
         summary = (
-            f"🏛️ <b>Listing → Peak:</b> ₹{init_price:,.2f} ({list_date}) → ₹{peak_high:,.2f} ({peak_date}) [+{rise_from_list_pct}%]\n"
             f"  ✅ <b>Step 1 Pass (Peak → Post-High Low):</b> ₹{peak_high:,.2f} → ₹{post_peak_low:,.2f} ({low_date}) "
-            f"[<b>-{peak_to_low_fall_pct}%</b> | -₹{drop_rs:,.2f}]\n"
+            f"[<b>-{peak_to_low_fall_pct}%</b> | -₹{drop_rs:,.2f}]
+"
+            f"  🏛️ <b>Listing → Peak:</b> ₹{init_price:,.2f} ({list_date}) → ₹{peak_high:,.2f} ({peak_date}) [+{rise_from_list_pct}%]
+"
             f"  📍 <b>Live Price vs Post-High Low:</b> ₹{current_price:,.2f} ({recovery_from_low_pct:+.1f}% from that low)"
         )
         return True, peak_to_low_fall_pct, summary, valid
@@ -409,6 +417,11 @@ def _evaluate_step1_from_daily_df(daily_df, current_price):
 
 
 def _check_step2_good_news_anytime(sym, prefetched_channel_items=None):
+    """
+    ORDER 2 (MANDATORY GATE):
+    Extracts GOOD NEWS across all 42 Indian news channels, NSE/SEBI filings,
+    and multi-query Google News RSS with NO time restriction.
+    """
     nse_host = "https://www." + "nseindia.com" + "/get-quotes/equity?symbol="
     nse_url = f"{nse_host}{urllib.parse.quote(sym)}"
 
@@ -540,7 +553,9 @@ def _check_step2_good_news_anytime(sym, prefetched_channel_items=None):
     if not matched_headlines:
         return False, "", []
 
-    joined_news = "\n    ".join(matched_headlines) + f'\n    🔗 <a href="{nse_url}">NSE Live Quote</a>'
+    joined_news = "
+    ".join(matched_headlines) + f'
+    🔗 <a href="{nse_url}">NSE Live Quote</a>'
     return True, joined_news, matched_channels
 
 
@@ -555,6 +570,13 @@ def _calc_wilder_rsi(closes, period=14):
 
 
 def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_channel_items):
+    """
+    Runs Order 2 (Good News Check) and Order 3 (Display-Only Remaining State with Status Indications).
+    Formats Telegram card strictly in your requested order:
+      1st: -60% to -90% Low Drop
+      2nd: Stock Name & Good News
+      3rd: Remaining Current Stock State (with full status indications)
+    """
     has_news, news_str, matched_channels = _check_step2_good_news_anytime(
         sym, prefetched_channel_items=prefetched_channel_items
     )
@@ -624,7 +646,7 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
         tot_vol = float(latest_daily.get("Volume", 0))
         vwap = price
         vwap_diff = 0.0
-        vwap_state = "N/A (Daily)"
+        vwap_state = "Above VWAP" if price >= vwap else "Below VWAP"
         green_vol = tot_vol if price >= float(latest_daily["Open"]) else 0
         red_vol = tot_vol if price < float(latest_daily["Open"]) else 0
         buy_val_cr = round((price * green_vol) / 1e7, 2)
@@ -635,6 +657,7 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
         avg_20d_vol = float(valid_daily["Volume"].tail(20).mean()) if len(valid_daily) >= 2 else 0
         rvol = round(tot_vol / avg_20d_vol, 1) if avg_20d_vol > 0 else 1.0
 
+    # 1. Day High Proximity State + Indication
     diff_rs = round(price - day_high, 2)
     diff_pct = round(((price - day_high) / day_high) * 100, 2) if day_high else 0.0
     states.append(f"    • Day High Dist: {diff_pct}% (₹{diff_rs})")
@@ -644,16 +667,20 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
     high_hint = "🟢 HIGH" if pos_in_range >= 75 else "🟢"
     low_hint = "🔴 LOW" if pos_in_range <= 25 else "🔴"
 
+    # 2. VWAP State + Indication
     states.append(f"    • VWAP State: {vwap_state} (₹{vwap} | {vwap_diff:+.2f}%)")
 
+    # 3. Volume Flow State + Indication
     buy_hint = "🟢 HIGH" if buy_pct >= sell_pct else "🔴 LOW"
     sell_hint = "🟢 HIGH" if sell_pct > buy_pct else "🔴 LOW"
     states.append(
         f"    • Volume Flow: {buy_pct}% Buy / {sell_pct}% Sell (Turnover: ₹{total_turnover_cr} Cr)"
     )
 
+    # 4. Relative Volume State + Indication
     states.append(f"    • Relative Vol: {rvol}x vs Prior Avg")
 
+    # 5. 50 & 200 DMA State + Indication
     closes = valid_daily["Close"].dropna()
     if len(closes) >= 50:
         dma50 = round(float(closes.tail(50).mean()), 2)
@@ -667,6 +694,7 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
     else:
         states.append("    • DMA State: Data Limited")
 
+    # 6. 14D Wilder RSI State + Indication
     if len(closes) >= 15:
         rsi = _calc_wilder_rsi(closes, 14)
         rsi_tag = "Overbought" if rsi > 70 else ("Oversold" if rsi < 30 else "Neutral/Momentum")
@@ -674,6 +702,7 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
     else:
         states.append("    • 14D RSI: N/A")
 
+    # 7. Market Cap State
     try:
         mcap_raw = getattr(tkr.fast_info, "market_cap", 0) or 0
         mcap_cr = round(mcap_raw / 1e7, 1)
@@ -681,6 +710,7 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
         mcap_cr = 0
     states.append(f"    • Market Cap: ₹{mcap_cr:,.1f} Cr")
 
+    # 8. 52-Week High/Low State + Indication
     hist_1y = valid_daily.tail(252)
     if not hist_1y.empty:
         high_52w = round(float(hist_1y["High"].max()), 2)
@@ -690,15 +720,30 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
 
     pct_today = round(((price - prev_close) / prev_close) * 100, 2) if prev_close else 0.0
 
+    # Strict Order with Complete Status Indications:
+    # 1st: -60% to -90% Low Drop Summary
+    # 2nd: Stock Name + Good News
+    # 3rd: Remaining Current Stock State (Display Only + Indications)
     block = (
-        f"• <b>{sym}</b> ({pct_today:+.2f}% today) | Live: ₹{price}\n"
-        f"  {listing_summary}\n"
-        f"  ✅ <b>Step 2 Pass ({len(matched_channels)} Good News Channel(s) - All Time):</b>\n    {news_str}\n"
-        f"  {high_hint} Today High: ₹{day_high} | {low_hint} Today Low: ₹{day_low}\n"
-        f"  {buy_hint} Buy Vol: {int(green_vol):,} ({buy_pct}%) | Val: ₹{buy_val_cr} Cr\n"
-        f"  {sell_hint} Sell Vol: {int(red_vol):,} ({sell_pct}%) | Val: ₹{sell_val_cr} Cr\n"
-        "  📊 <b>Current Stock State (Display Only):</b>\n"
-        + "\n".join(states)
+        f"🔻 <b>[-{fall_pct}% Low]</b>
+"
+        f"{listing_summary}
+"
+        f"• <b>{sym}</b> ({pct_today:+.2f}% today) | Live: ₹{price}
+"
+        f"  ✅ <b>Step 2 Pass ({len(matched_channels)} Good News Channel(s) - All Time):</b>
+    {news_str}
+"
+        f"  {high_hint} Today High: ₹{day_high} | {low_hint} Today Low: ₹{day_low}
+"
+        f"  {buy_hint} Buy Vol: {int(green_vol):,} ({buy_pct}%) | Val: ₹{buy_val_cr} Cr
+"
+        f"  {sell_hint} Sell Vol: {int(red_vol):,} ({sell_pct}%) | Val: ₹{sell_val_cr} Cr
+"
+        "  📊 <b>Current Stock State (Display Only):</b>
+"
+        + "
+".join(states)
     )
     return {
         "symbol": sym,
@@ -713,7 +758,6 @@ def run_price_gain_scanner():
     global _SCAN_STARTED_AT
 
     now_epoch = time.time()
-    # Auto-expire any stale lock older than 300s (in case Vercel killed the previous worker mid-run)
     if _SCAN_STARTED_AT > 0 and (now_epoch - _SCAN_STARTED_AT) < 300:
         elapsed_so_far = round(now_epoch - _SCAN_STARTED_AT, 1)
         return {
@@ -747,6 +791,7 @@ def run_price_gain_scanner():
         scanned_count = 0
         stocks_with_data = 0
 
+        # PHASE 1: Order 1 Gate (-60% to -90% Peak-to-Post-Peak-Low across ALL NSE stocks)
         for i in range(0, len(pending_syms), DOWNLOAD_CHUNK_SIZE):
             if time.time() - scan_start > MAX_SCAN_SECONDS * 0.70:
                 logger.warning("Reached 70% time budget during historical download; moving to Phase 2.")
@@ -795,6 +840,7 @@ def run_price_gain_scanner():
                 except Exception:
                     continue
 
+        # PHASE 2: Order 2 (Good News) & Order 3 (Remaining State)
         triggered = []
         alert_blocks = []
 
@@ -851,6 +897,7 @@ def run_price_gain_scanner():
                         continue
 
         if alert_blocks:
+            # Sort strictly from deepest drop (-90%) down to -60%
             alert_blocks.sort(key=lambda x: x[0], reverse=True)
             triggered.sort(
                 key=lambda x: float(x["peak_to_low_fall"].strip("-%")), reverse=True
@@ -858,17 +905,24 @@ def run_price_gain_scanner():
 
             header = (
                 f"📉 <b>Full NSE Scan ({len(active_channels)} Active News Channels): "
-                f"Peak-to-Low (-50% to -90%) + Good News (+{len(alert_blocks)} New | Total Today: {len(alerted_list)})</b>\n"
-                f"{nifty_banner}\n\n"
+                f"Peak-to-Low (-60% to -90%) + Good News (+{len(alert_blocks)} New | Total Today: {len(alerted_list)})</b>
+"
+                f"{nifty_banner}
+
+"
             )
             current_msg = header
             for _, block in alert_blocks:
                 if len(current_msg) + len(block) + 2 > 3000:
                     send_telegram_alert(current_msg.strip())
                     time.sleep(0.4)
-                    current_msg = block + "\n\n"
+                    current_msg = block + "
+
+"
                 else:
-                    current_msg += block + "\n\n"
+                    current_msg += block + "
+
+"
             if current_msg.strip():
                 send_telegram_alert(current_msg.strip())
 
