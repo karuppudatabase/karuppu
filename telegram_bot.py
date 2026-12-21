@@ -4,6 +4,7 @@ from email.utils import parsedate_to_datetime
 import html
 import os
 import re
+import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -25,13 +26,13 @@ IST = timezone(timedelta(hours=5, minutes=30))
 MIN_FALL_PCT = 60.0
 MAX_FALL_PCT = 90.0
 
-# 5-minute overall budget (290s safety buffer) & bulk download chunk size
-MAX_SCAN_SECONDS = 290
-DOWNLOAD_CHUNK_SIZE = 200
+# 1-minute cron-safe budget (48s safety buffer per cron tick so every 1-min hit checks cleanly & sends 1-by-1)
+MAX_CRON_SECONDS = 48
+CHUNK_PER_MINUTE = 300
 MAX_WORKERS = 12
 
-# Timestamp-based lock (auto-expires after 300s)
-_SCAN_STARTED_AT = 0.0
+_LAST_CRON_SLOT = ""
+_TG_SEND_LOCK = threading.Lock()
 
 HEADERS = {
     "User-Agent": (
@@ -173,7 +174,7 @@ def _symbol_in_text(sym: str, upper_text: str) -> bool:
 def _fetch_channel_items(channel_name, feed_url):
     items_out = []
     try:
-        res = requests.get(feed_url, headers=HEADERS, timeout=6)
+        res = requests.get(feed_url, headers=HEADERS, timeout=5)
         if res.status_code != 200:
             return items_out
         root = ET.fromstring(res.text)
@@ -251,7 +252,7 @@ def _get_alerted_from_telegram():
         chat_info = _tg_api("getChat", {"chat_id": TG_CHAT_ID})
         if chat_info is not None:
             break
-        time.sleep(0.3)
+        time.sleep(0.25)
 
     if chat_info is None:
         return [], None
@@ -572,7 +573,7 @@ def _calc_wilder_rsi(closes, period=14):
 
 def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_channel_items):
     """
-    Runs Order 2 (Good News Check) and Order 3 (Display-Only Remaining State with Status Indications).
+    Runs Order 2 (Good News Check) and Order 3 (Display-Only State with Red/Green/Yellow Indications).
     """
     has_news, news_str, matched_channels = _check_step2_good_news_anytime(
         sym, prefetched_channel_items=prefetched_channel_items
@@ -654,73 +655,126 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
         avg_20d_vol = float(valid_daily["Volume"].tail(20).mean()) if len(valid_daily) >= 2 else 0
         rvol = round(tot_vol / avg_20d_vol, 1) if avg_20d_vol > 0 else 1.0
 
-    # 1. Day High Proximity State
+    # 1. Day High Proximity State + Red/Green/Yellow Indication
     diff_rs = round(price - day_high, 2)
     diff_pct = round(((price - day_high) / day_high) * 100, 2) if day_high else 0.0
-    states.append(f"    • Day High Dist: {diff_pct}% (₹{diff_rs})")
+    if abs(diff_pct) <= 1.5:
+        dhd_ind = "🟢"
+    elif abs(diff_pct) <= 4.0:
+        dhd_ind = "🟡"
+    else:
+        dhd_ind = "🔴"
+    states.append(f"    {dhd_ind} Day High Dist: {diff_pct}% (₹{diff_rs})")
 
     day_range = day_high - day_low
     pos_in_range = ((price - day_low) / day_range * 100) if day_range > 0 else 100.0
     high_hint = "🟢 HIGH" if pos_in_range >= 75 else "🟢"
     low_hint = "🔴 LOW" if pos_in_range <= 25 else "🔴"
 
-    # 2. VWAP State
-    states.append(f"    • VWAP State: {vwap_state} (₹{vwap} | {vwap_diff:+.2f}%)")
+    # 2. VWAP State + Red/Green/Yellow Indication
+    if price > vwap:
+        vwap_ind = "🟢"
+    elif price == vwap:
+        vwap_ind = "🟡"
+    else:
+        vwap_ind = "🔴"
+    states.append(f"    {vwap_ind} VWAP State: {vwap_state} (₹{vwap} | {vwap_diff:+.2f}%)")
 
-    # 3. Volume Flow State
+    # 3. Volume Flow State + Red/Green/Yellow Indication
     buy_hint = "🟢 HIGH" if buy_pct >= sell_pct else "🔴 LOW"
     sell_hint = "🟢 HIGH" if sell_pct > buy_pct else "🔴 LOW"
+    if buy_pct >= 60:
+        vol_ind = "🟢"
+    elif buy_pct >= 45:
+        vol_ind = "🟡"
+    else:
+        vol_ind = "🔴"
     states.append(
-        f"    • Volume Flow: {buy_pct}% Buy / {sell_pct}% Sell (Turnover: ₹{total_turnover_cr} Cr)"
+        f"    {vol_ind} Volume Flow: {buy_pct}% Buy / {sell_pct}% Sell (Turnover: ₹{total_turnover_cr} Cr)"
     )
 
-    # 4. Relative Volume State
-    states.append(f"    • Relative Vol: {rvol}x vs Prior Avg")
+    # 4. Relative Volume State + Red/Green/Yellow Indication
+    if rvol >= 1.5:
+        rvol_ind = "🟢"
+    elif rvol >= 0.8:
+        rvol_ind = "🟡"
+    else:
+        rvol_ind = "🔴"
+    states.append(f"    {rvol_ind} Relative Vol: {rvol}x vs Prior Avg")
 
-    # 5. 50 & 200 DMA State
+    # 5. 50 & 200 DMA State + Red/Green/Yellow Indication
     closes = valid_daily["Close"].dropna()
     if len(closes) >= 50:
         dma50 = round(float(closes.tail(50).mean()), 2)
         dma200 = round(float(closes.tail(200).mean()), 2) if len(closes) >= 200 else dma50
-        dma_status = (
-            "Above 50 & 200 DMA"
-            if (price > dma50 and price > dma200)
-            else ("Above 50 DMA" if price > dma50 else "Below 50/200 DMA")
-        )
-        states.append(f"    • DMA State: {dma_status} (50D: ₹{dma50} | 200D: ₹{dma200})")
+        if price > dma50 and price > dma200:
+            dma_status = "Above 50 & 200 DMA"
+            dma_ind = "🟢"
+        elif price > dma50 or price > dma200:
+            dma_status = "Above 50 DMA" if price > dma50 else "Above 200 DMA"
+            dma_ind = "🟡"
+        else:
+            dma_status = "Below 50/200 DMA"
+            dma_ind = "🔴"
+        states.append(f"    {dma_ind} DMA State: {dma_status} (50D: ₹{dma50} | 200D: ₹{dma200})")
     else:
-        states.append("    • DMA State: Data Limited")
+        states.append("    🟡 DMA State: Data Limited")
 
-    # 6. 14D Wilder RSI State
+    # 6. 14D Wilder RSI State + Red/Green/Yellow Indication
     if len(closes) >= 15:
         rsi = _calc_wilder_rsi(closes, 14)
-        rsi_tag = "Overbought" if rsi > 70 else ("Oversold" if rsi < 30 else "Neutral/Momentum")
-        states.append(f"    • 14D RSI: {rsi} ({rsi_tag})")
+        if 50 <= rsi <= 70:
+            rsi_tag = "Bullish Momentum"
+            rsi_ind = "🟢"
+        elif 35 <= rsi < 50:
+            rsi_tag = "Neutral/Momentum"
+            rsi_ind = "🟡"
+        elif rsi < 35:
+            rsi_tag = "Oversold"
+            rsi_ind = "🟡"
+        else:
+            rsi_tag = "Overbought"
+            rsi_ind = "🔴"
+        states.append(f"    {rsi_ind} 14D RSI: {rsi} ({rsi_tag})")
     else:
-        states.append("    • 14D RSI: N/A")
+        states.append("    🟡 14D RSI: N/A")
 
-    # 7. Market Cap State
+    # 7. Market Cap State + Red/Green/Yellow Indication
     try:
         mcap_raw = getattr(tkr.fast_info, "market_cap", 0) or 0
         mcap_cr = round(mcap_raw / 1e7, 1)
     except Exception:
         mcap_cr = 0
-    states.append(f"    • Market Cap: ₹{mcap_cr:,.1f} Cr")
+    if mcap_cr >= 1000:
+        mcap_ind = "🟢"
+    elif mcap_cr >= 250:
+        mcap_ind = "🟡"
+    else:
+        mcap_ind = "🔴"
+    states.append(f"    {mcap_ind} Market Cap: ₹{mcap_cr:,.1f} Cr")
 
-    # 8. 52-Week High/Low State
+    # 8. 52-Week High/Low State + Red/Green/Yellow Indication
     hist_1y = valid_daily.tail(252)
     if not hist_1y.empty:
         high_52w = round(float(hist_1y["High"].max()), 2)
         low_52w = round(float(hist_1y["Low"].min()), 2)
         dist_52w = round(((price - high_52w) / high_52w) * 100, 1) if high_52w > 0 else 0.0
-        states.append(f"    • 52W Range: ₹{low_52w} – ₹{high_52w} ({dist_52w}% from 52W High)")
+        if abs(dist_52w) <= 15.0:
+            w52_ind = "🟢"
+        elif abs(dist_52w) <= 40.0:
+            w52_ind = "🟡"
+        else:
+            w52_ind = "🔴"
+        states.append(f"    {w52_ind} 52W Range: ₹{low_52w} – ₹{high_52w} ({dist_52w}% from 52W High)")
 
     pct_today = round(((price - prev_close) / prev_close) * 100, 2) if prev_close else 0.0
+    live_ind = "🟢" if pct_today >= 0 else "🔴"
 
+    # Top line shows Current Live Price right beside the -60% to -90% drop!
     block = "\n".join([
-        f"🔻 <b>[-{fall_pct}% Low]</b>",
+        f"🔻 <b>[-{fall_pct}% Low]</b> | {live_ind} <b>Live Price: ₹{price:,.2f}</b> ({pct_today:+.2f}% today)",
         listing_summary,
-        f"• <b>{sym}</b> ({pct_today:+.2f}% today) | Live: ₹{price}",
+        f"• <b>{sym}</b> ({pct_today:+.2f}% today) | Live: ₹{price:,.2f}",
         f"  ✅ <b>Step 2 Pass ({len(matched_channels)} Good News Channel(s) - All Time):</b>",
         f"    {news_str}",
         f"  {high_hint} Today High: ₹{day_high} | {low_hint} Today Low: ₹{day_low}",
@@ -739,69 +793,68 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
 
 
 def run_price_gain_scanner():
-    global _SCAN_STARTED_AT
+    global _LAST_CRON_SLOT
 
-    now_epoch = time.time()
-    if _SCAN_STARTED_AT > 0 and (now_epoch - _SCAN_STARTED_AT) < 300:
-        elapsed_so_far = round(now_epoch - _SCAN_STARTED_AT, 1)
+    scan_start = time.time()
+    now_ist = datetime.now(IST)
+    current_slot = now_ist.strftime("%Y-%m-%d %H:%M")
+
+    # Prevent duplicate execution inside the same 1-minute cron tick
+    if _LAST_CRON_SLOT == current_slot:
         return {
             "status": "skipped",
-            "reason": f"Full NSE scan is currently running ({elapsed_so_far}s elapsed, auto-resets at 300s).",
+            "reason": f"1-minute cron slot {current_slot} IST already processed.",
+        }
+    _LAST_CRON_SLOT = current_slot
+
+    raw_syms = get_all_nse_symbols()
+    all_syms = _normalize_symbols(raw_syms)
+
+    if not all_syms:
+        return {
+            "status": "error",
+            "reason": "get_all_nse_symbols() returned 0 symbols.",
         }
 
-    _SCAN_STARTED_AT = now_epoch
-    scan_start = now_epoch
-    now_ist = datetime.now(IST)
+    # Rotate seamlessly across all NSE stocks on every 1-minute cron hit (300 stocks/min -> full NSE every ~7 mins)
+    total_slices = (len(all_syms) + CHUNK_PER_MINUTE - 1) // CHUNK_PER_MINUTE
+    current_slice = now_ist.minute % total_slices
+    start_idx = current_slice * CHUNK_PER_MINUTE
+    slice_syms = all_syms[start_idx : start_idx + CHUNK_PER_MINUTE]
 
-    try:
-        raw_syms = get_all_nse_symbols()
-        all_syms = _normalize_symbols(raw_syms)
+    alerted_list, pinned_id = _get_alerted_from_telegram()
+    already_alerted = set(alerted_list)
+    nifty_banner = _get_nifty_regime()
 
-        if not all_syms:
-            return {
-                "status": "error",
-                "reason": "get_all_nse_symbols() returned 0 symbols.",
-            }
+    prefetched_channel_items, active_channels = _prefetch_all_news_channels()
 
-        alerted_list, pinned_id = _get_alerted_from_telegram()
-        already_alerted = set(alerted_list)
-        nifty_banner = _get_nifty_regime()
+    pending_syms = [s for s in slice_syms if s not in already_alerted]
 
-        prefetched_channel_items, active_channels = _prefetch_all_news_channels()
+    step1_candidates = []
+    scanned_count = 0
+    stocks_with_data = 0
 
-        pending_syms = [s for s in all_syms if s not in already_alerted]
+    if pending_syms:
+        tickers = [f"{s}.NS" for s in pending_syms]
+        try:
+            bulk_df = yf.download(
+                tickers,
+                period="max",
+                interval="1d",
+                group_by="ticker",
+                threads=True,
+                progress=False,
+            )
+        except Exception as dl_err:
+            logger.error(f"1-min slice download error: {dl_err}")
+            bulk_df = None
 
-        step1_candidates = []
-        scanned_count = 0
-        stocks_with_data = 0
-
-        # PHASE 1: Order 1 Gate (-60% to -90% Peak-to-Post-Peak-Low across ALL NSE stocks)
-        for i in range(0, len(pending_syms), DOWNLOAD_CHUNK_SIZE):
-            if time.time() - scan_start > MAX_SCAN_SECONDS * 0.70:
-                logger.warning("Reached 70% time budget during historical download; moving to Phase 2.")
-                break
-
-            chunk = pending_syms[i : i + DOWNLOAD_CHUNK_SIZE]
-            tickers = [f"{s}.NS" for s in chunk]
-
-            try:
-                bulk_df = yf.download(
-                    tickers,
-                    period="max",
-                    interval="1d",
-                    group_by="ticker",
-                    threads=True,
-                    progress=False,
-                )
-            except Exception as dl_err:
-                logger.error(f"Chunk download error: {dl_err}")
-                continue
-
-            for sym in chunk:
+        if bulk_df is not None:
+            for sym in pending_syms:
                 scanned_count += 1
                 ticker = f"{sym}.NS"
                 try:
-                    sub = _extract_ticker_df(bulk_df, ticker, len(chunk))
+                    sub = _extract_ticker_df(bulk_df, ticker, len(pending_syms))
                     if sub is None or sub.empty or "Close" not in sub:
                         continue
 
@@ -824,35 +877,38 @@ def run_price_gain_scanner():
                 except Exception:
                     continue
 
-        # PHASE 2: Order 2 (Good News) & Order 3 (Remaining State)
-        triggered = []
-        alert_blocks = []
+    # Sort deepest drop (-90%) to -60% first
+    step1_candidates.sort(key=lambda x: x[3], reverse=True)
 
-        if step1_candidates:
-            with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-                future_to_sym = {
-                    executor.submit(
-                        _process_candidate,
-                        sym,
-                        valid_daily,
-                        listing_summary,
-                        fall_pct,
-                        prefetched_channel_items,
-                    ): sym
-                    for sym, valid_daily, listing_summary, fall_pct in step1_candidates
-                }
+    # Check & send ONE BY ONE immediately to Telegram as each stock qualifies
+    triggered = []
 
-                for future in as_completed(future_to_sym):
-                    if time.time() - scan_start > MAX_SCAN_SECONDS:
-                        logger.warning("Reached 5-minute ceiling; flushing collected alerts.")
-                        break
+    if step1_candidates:
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+            future_to_sym = {
+                executor.submit(
+                    _process_candidate,
+                    sym,
+                    valid_daily,
+                    listing_summary,
+                    fall_pct,
+                    prefetched_channel_items,
+                ): sym
+                for sym, valid_daily, listing_summary, fall_pct in step1_candidates
+            }
 
-                    sym = future_to_sym[future]
-                    try:
-                        res = future.result()
-                        if not res:
-                            continue
+            for future in as_completed(future_to_sym):
+                if time.time() - scan_start > MAX_CRON_SECONDS:
+                    logger.warning("Reached 48s 1-minute cron ceiling; remaining stocks checked on next tick.")
+                    break
 
+                sym = future_to_sym[future]
+                try:
+                    res = future.result()
+                    if not res:
+                        continue
+
+                    with _TG_SEND_LOCK:
                         fresh_list, fresh_pinned_id = _get_alerted_from_telegram()
                         if fresh_list:
                             pinned_id = fresh_pinned_id or pinned_id
@@ -864,9 +920,20 @@ def run_price_gain_scanner():
                                     already_alerted.add(s)
                                     alerted_list.append(s)
 
+                        if sym in already_alerted:
+                            continue
+
                         already_alerted.add(sym)
                         alerted_list.append(sym)
                         _sync_alerted_to_telegram(alerted_list, pinned_id=pinned_id)
+
+                        # Send ONE BY ONE immediately as its own standalone Telegram message
+                        single_msg = (
+                            f"📉 <b>Alert #{len(alerted_list)} Today ({len(active_channels)} News Channels)</b> | {nifty_banner}\n\n"
+                            f"{res['block']}"
+                        )
+                        send_telegram_alert(single_msg)
+                        time.sleep(0.3)
 
                         triggered.append(
                             {
@@ -876,47 +943,24 @@ def run_price_gain_scanner():
                                 "channels": res["channels"],
                             }
                         )
-                        alert_blocks.append((res["fall_pct"], res["block"]))
-                    except Exception:
-                        continue
+                except Exception:
+                    continue
 
-        if alert_blocks:
-            alert_blocks.sort(key=lambda x: x[0], reverse=True)
-            triggered.sort(
-                key=lambda x: float(x["peak_to_low_fall"].strip("-%")), reverse=True
-            )
+    triggered.sort(
+        key=lambda x: float(x["peak_to_low_fall"].strip("-%")), reverse=True
+    )
 
-            header = (
-                f"📉 <b>Full NSE Scan ({len(active_channels)} Active News Channels): "
-                f"Peak-to-Low (-60% to -90%) + Good News (+{len(alert_blocks)} New | Total Today: {len(alerted_list)})</b>\n"
-                f"{nifty_banner}\n\n"
-            )
-            current_msg = header
-            for _, block in alert_blocks:
-                if len(current_msg) + len(block) + 2 > 3000:
-                    send_telegram_alert(current_msg.strip())
-                    time.sleep(0.4)
-                    current_msg = block + "\n\n"
-                else:
-                    current_msg += block + "\n\n"
-            if current_msg.strip():
-                send_telegram_alert(current_msg.strip())
-
-        elapsed_sec = round(time.time() - scan_start, 1)
-        return {
-            "status": "ok",
-            "time_ist": now_ist.strftime("%H:%M:%S"),
-            "elapsed_seconds": elapsed_sec,
-            "nifty": nifty_banner,
-            "news_channels_configured": len(INDIAN_NEWS_CHANNELS),
-            "news_channels_active": active_channels,
-            "news_items_extracted": len(prefetched_channel_items),
-            "total_nse_symbols": len(all_syms),
-            "symbols_scanned": scanned_count,
-            "stocks_with_valid_data": stocks_with_data,
-            "step1_deep_fall_matches": len(step1_candidates),
-            "new_alerts_sent": triggered,
-            "total_alerted_today": len(alerted_list),
-        }
-    finally:
-        _SCAN_STARTED_AT = 0.0
+    elapsed_sec = round(time.time() - scan_start, 1)
+    return {
+        "status": "ok",
+        "time_ist": now_ist.strftime("%H:%M:%S"),
+        "elapsed_seconds": elapsed_sec,
+        "nifty": nifty_banner,
+        "cron_slice": f"{current_slice + 1} of {total_slices} ({start_idx + 1}-{start_idx + len(slice_syms)} of {len(all_syms)})",
+        "news_channels_active": len(active_channels),
+        "symbols_scanned": scanned_count,
+        "stocks_with_valid_data": stocks_with_data,
+        "step1_deep_fall_matches": len(step1_candidates),
+        "new_alerts_sent": triggered,
+        "total_alerted_today": len(alerted_list),
+    }
