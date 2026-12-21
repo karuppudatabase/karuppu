@@ -88,9 +88,10 @@ INDIAN_NEWS_CHANNELS = [
     ("SEBI Regulatory Updates", "https://www." + "sebi.gov.in" + "/sebirss.xml"),
 ]
 
+# Multi-Channel Google News Queries restricted strictly to Today & Yesterday (when:2d)
 GOOGLE_NEWS_CHANNEL_QUERIES = [
-    '"{sym}" NSE OR BSE share OR stock',
-    '"{sym}" order OR dividend OR profit OR approval OR contract',
+    '"{sym}" NSE OR BSE share OR stock when:2d',
+    '"{sym}" order OR dividend OR profit OR approval OR contract when:2d',
 ]
 
 GOOD_NEWS_KEYWORDS = (
@@ -171,7 +172,14 @@ def _symbol_in_text(sym: str, upper_text: str) -> bool:
     return bool(re.search(pattern, upper_text))
 
 
-def _fetch_channel_items(channel_name, feed_url):
+def _is_today_or_yesterday(dt_ist, today_date, yesterday_date):
+    if dt_ist is None:
+        return False
+    return dt_ist.date() in (today_date, yesterday_date)
+
+
+def _fetch_channel_items(channel_name, feed_url, today_date, yesterday_date):
+    """Fetches a single RSS channel and keeps ONLY Today & Yesterday (IST) headlines."""
     items_out = []
     try:
         res = requests.get(feed_url, headers=HEADERS, timeout=5)
@@ -182,14 +190,16 @@ def _fetch_channel_items(channel_name, feed_url):
             raw_title = (item.findtext("title") or "").strip()
             raw_link = (item.findtext("link") or "").strip()
             pub_str = (item.findtext("pubDate") or "").strip()
-            if not raw_title:
+            if not raw_title or not pub_str:
                 continue
-            dt_ist = None
-            if pub_str:
-                try:
-                    dt_ist = parsedate_to_datetime(pub_str).astimezone(IST)
-                except Exception:
-                    dt_ist = None
+            try:
+                dt_ist = parsedate_to_datetime(pub_str).astimezone(IST)
+            except Exception:
+                continue
+
+            if not _is_today_or_yesterday(dt_ist, today_date, yesterday_date):
+                continue
+
             items_out.append({
                 "channel": channel_name,
                 "title": raw_title,
@@ -203,12 +213,16 @@ def _fetch_channel_items(channel_name, feed_url):
 
 
 def _prefetch_all_news_channels():
+    now_ist = datetime.now(IST)
+    today_date = now_ist.date()
+    yesterday_date = today_date - timedelta(days=1)
+
     all_items = []
     active_channels = set()
 
     with ThreadPoolExecutor(max_workers=16) as executor:
         futures = {
-            executor.submit(_fetch_channel_items, name, url): name
+            executor.submit(_fetch_channel_items, name, url, today_date, yesterday_date): name
             for name, url in INDIAN_NEWS_CHANNELS
         }
         for future in as_completed(futures):
@@ -221,10 +235,7 @@ def _prefetch_all_news_channels():
             except Exception:
                 continue
 
-    all_items.sort(
-        key=lambda x: x["dt_ist"] if x["dt_ist"] is not None else datetime.min.replace(tzinfo=IST),
-        reverse=True,
-    )
+    all_items.sort(key=lambda x: x["dt_ist"], reverse=True)
     return all_items, sorted(list(active_channels))
 
 
@@ -420,12 +431,16 @@ def _evaluate_step1_from_daily_df(daily_df, current_price):
         return False, 0.0, "", daily_df
 
 
-def _check_step2_good_news_anytime(sym, prefetched_channel_items=None):
+def _check_step2_good_news_today_or_yesterday(sym, prefetched_channel_items=None):
     """
     ORDER 2 (MANDATORY GATE):
-    Extracts GOOD NEWS across all 42 Indian news channels, NSE/SEBI filings,
-    and multi-query Google News RSS with NO time restriction.
+    Shows ONLY stocks that have GOOD NEWS from TODAY or YESTERDAY (IST).
+    Any stock without Today or Yesterday news is skipped immediately.
     """
+    now_ist = datetime.now(IST)
+    today_date = now_ist.date()
+    yesterday_date = today_date - timedelta(days=1)
+
     nse_host = "https://www." + "nseindia.com" + "/get-quotes/equity?symbol="
     nse_url = f"{nse_host}{urllib.parse.quote(sym)}"
 
@@ -433,7 +448,11 @@ def _check_step2_good_news_anytime(sym, prefetched_channel_items=None):
     seen_titles = set()
     matched_channels = []
 
+    # 1. Check all 42 pre-fetched Indian Financial News Channels (Today & Yesterday IST only)
     for art in prefetched_channel_items or []:
+        dt_ist = art.get("dt_ist")
+        if not _is_today_or_yesterday(dt_ist, today_date, yesterday_date):
+            continue
         if not _symbol_in_text(sym, art["upper_title"]):
             continue
         if not _is_good_news(art["title"]):
@@ -444,11 +463,8 @@ def _check_step2_good_news_anytime(sym, prefetched_channel_items=None):
             continue
         seen_titles.add(norm_key)
 
-        ts_ist = (
-            art["dt_ist"].strftime("%d-%b-%Y %I:%M %p IST")
-            if art.get("dt_ist") is not None
-            else "Latest"
-        )
+        day_tag = "TODAY" if dt_ist.date() == today_date else "YESTERDAY"
+        ts_ist = dt_ist.strftime("%d-%b-%Y %I:%M %p IST")
         safe_title = html.escape(art["title"])
         safe_channel = html.escape(art["channel"])
         target_url = art["link"] if art["link"].startswith("http") else nse_url
@@ -458,11 +474,12 @@ def _check_step2_good_news_anytime(sym, prefetched_channel_items=None):
             matched_channels.append(art["channel"])
 
         matched_headlines.append(
-            f'🟢 [<b>{safe_channel}</b>] <a href="{safe_link}">{safe_title}</a> [{ts_ist}]'
+            f'🟢 [<b>{day_tag} | {safe_channel}</b>] <a href="{safe_link}">{safe_title}</a> [{ts_ist}]'
         )
         if len(matched_headlines) >= 4:
             break
 
+    # 2. Check Multi-Query Google News RSS (Today & Yesterday IST only)
     if len(matched_headlines) < 4:
         rss_host = "https://news." + "google.com" + "/rss/search?q="
         for q_template in GOOGLE_NEWS_CHANNEL_QUERIES:
@@ -481,7 +498,15 @@ def _check_step2_good_news_anytime(sym, prefetched_channel_items=None):
                     raw_link = (item.findtext("link") or "").strip()
                     pub_str = (item.findtext("pubDate") or "").strip()
 
-                    if not raw_title:
+                    if not raw_title or not pub_str:
+                        continue
+
+                    try:
+                        dt_ist = parsedate_to_datetime(pub_str).astimezone(IST)
+                    except Exception:
+                        continue
+
+                    if not _is_today_or_yesterday(dt_ist, today_date, yesterday_date):
                         continue
 
                     low_title = raw_title.lower()
@@ -501,6 +526,9 @@ def _check_step2_good_news_anytime(sym, prefetched_channel_items=None):
                     else:
                         headline_clean, source_channel = raw_title, "Google News"
 
+                    if not _symbol_in_text(sym, headline_clean.upper()):
+                        continue
+
                     if not _is_good_news(headline_clean):
                         continue
 
@@ -512,43 +540,44 @@ def _check_step2_good_news_anytime(sym, prefetched_channel_items=None):
                     if source_channel not in matched_channels:
                         matched_channels.append(source_channel)
 
-                    ts_ist = "Recent"
-                    if pub_str:
-                        try:
-                            dt_ist = parsedate_to_datetime(pub_str).astimezone(IST)
-                            ts_ist = dt_ist.strftime("%d-%b-%Y %I:%M %p IST")
-                        except Exception:
-                            pass
-
+                    day_tag = "TODAY" if dt_ist.date() == today_date else "YESTERDAY"
+                    ts_ist = dt_ist.strftime("%d-%b-%Y %I:%M %p IST")
                     safe_title = html.escape(headline_clean)
                     safe_channel = html.escape(source_channel)
                     target_url = raw_link if raw_link.startswith("http") else nse_url
                     safe_link = html.escape(target_url, quote=True)
 
                     matched_headlines.append(
-                        f'🟢 [<b>{safe_channel}</b>] <a href="{safe_link}">{safe_title}</a> [{ts_ist}]'
+                        f'🟢 [<b>{day_tag} | {safe_channel}</b>] <a href="{safe_link}">{safe_title}</a> [{ts_ist}]'
                     )
                     if len(matched_headlines) >= 4:
                         break
             except Exception:
                 continue
 
+    # 3. Fallback to nse_alerts.py corporate events & filings helper (Today & Yesterday IST only)
     if not matched_headlines:
         try:
-            _, updates, _ = build_news_and_filings_alert(symbol=sym, max_age_mins=525600)
+            _, updates, _ = build_news_and_filings_alert(symbol=sym, max_age_mins=2880)
             for item in updates:
+                mins_ago = item.get("mins_ago", 0)
+                event_dt_ist = now_ist - timedelta(minutes=mins_ago)
+                if not _is_today_or_yesterday(event_dt_ist, today_date, yesterday_date):
+                    continue
+                if not _symbol_in_text(sym, item.get("title", "").upper()):
+                    continue
                 if not _is_good_news(item.get("title", "")):
                     continue
 
                 if "NSE/BSE Filing" not in matched_channels:
                     matched_channels.append("NSE/BSE Filing")
 
-                mins_ago = item.get("mins_ago", 0)
+                day_tag = "TODAY" if event_dt_ist.date() == today_date else "YESTERDAY"
                 safe_title = html.escape(item["title"])
                 link = item.get("link") or nse_url
                 safe_link = html.escape(link, quote=True)
                 matched_headlines.append(
-                    f'🟢 [<b>NSE/BSE Filing</b>] <a href="{safe_link}">{safe_title}</a> ({mins_ago}m ago)'
+                    f'🟢 [<b>{day_tag} | NSE/BSE Filing</b>] <a href="{safe_link}">{safe_title}</a> ({mins_ago}m ago)'
                 )
                 break
         except Exception:
@@ -573,9 +602,9 @@ def _calc_wilder_rsi(closes, period=14):
 
 def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_channel_items):
     """
-    Runs Order 2 (Good News Check) and Order 3 (Display-Only State with Red/Green/Yellow Indications).
+    Runs Order 2 (Today & Yesterday Good News Check) and Order 3 (Display-Only State).
     """
-    has_news, news_str, matched_channels = _check_step2_good_news_anytime(
+    has_news, news_str, matched_channels = _check_step2_good_news_today_or_yesterday(
         sym, prefetched_channel_items=prefetched_channel_items
     )
     if not has_news:
@@ -770,12 +799,11 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
     pct_today = round(((price - prev_close) / prev_close) * 100, 2) if prev_close else 0.0
     live_ind = "🟢" if pct_today >= 0 else "🔴"
 
-    # Top line shows Current Live Price right beside the -60% to -90% drop!
     block = "\n".join([
         f"🔻 <b>[-{fall_pct}% Low]</b> | {live_ind} <b>Live Price: ₹{price:,.2f}</b> ({pct_today:+.2f}% today)",
         listing_summary,
         f"• <b>{sym}</b> ({pct_today:+.2f}% today) | Live: ₹{price:,.2f}",
-        f"  ✅ <b>Step 2 Pass ({len(matched_channels)} Good News Channel(s) - All Time):</b>",
+        f"  ✅ <b>Step 2 Pass ({len(matched_channels)} Good News Channel(s) - Today &amp; Yesterday Only):</b>",
         f"    {news_str}",
         f"  {high_hint} Today High: ₹{day_high} | {low_hint} Today Low: ₹{day_low}",
         f"  {buy_hint} Buy Vol: {int(green_vol):,} ({buy_pct}%) | Val: ₹{buy_val_cr} Cr",
@@ -799,7 +827,6 @@ def run_price_gain_scanner():
     now_ist = datetime.now(IST)
     current_slot = now_ist.strftime("%Y-%m-%d %H:%M")
 
-    # Prevent duplicate execution inside the same 1-minute cron tick
     if _LAST_CRON_SLOT == current_slot:
         return {
             "status": "skipped",
@@ -816,7 +843,6 @@ def run_price_gain_scanner():
             "reason": "get_all_nse_symbols() returned 0 symbols.",
         }
 
-    # Rotate seamlessly across all NSE stocks on every 1-minute cron hit (300 stocks/min -> full NSE every ~7 mins)
     total_slices = (len(all_syms) + CHUNK_PER_MINUTE - 1) // CHUNK_PER_MINUTE
     current_slice = now_ist.minute % total_slices
     start_idx = current_slice * CHUNK_PER_MINUTE
@@ -877,10 +903,8 @@ def run_price_gain_scanner():
                 except Exception:
                     continue
 
-    # Sort deepest drop (-90%) to -60% first
     step1_candidates.sort(key=lambda x: x[3], reverse=True)
 
-    # Check & send ONE BY ONE immediately to Telegram as each stock qualifies
     triggered = []
 
     if step1_candidates:
@@ -927,7 +951,6 @@ def run_price_gain_scanner():
                         alerted_list.append(sym)
                         _sync_alerted_to_telegram(alerted_list, pinned_id=pinned_id)
 
-                        # Send ONE BY ONE immediately as its own standalone Telegram message
                         single_msg = (
                             f"📉 <b>Alert #{len(alerted_list)} Today ({len(active_channels)} News Channels)</b> | {nifty_banner}\n\n"
                             f"{res['block']}"
