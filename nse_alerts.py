@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import time
@@ -9,11 +10,6 @@ from events_alerts import fetch_corporate_events_and_filings
 from logger_config import get_logger
 
 logger = get_logger(__name__)
-
-def your_function():
-    logger.info("Running inside separate file")
-
-
 
 CACHE_FILE = "/tmp/sent_news.json"
 MAX_AGE_MINUTES = 120
@@ -28,7 +24,7 @@ def _load_sent_cache():
     today_str = time.strftime("%Y-%m-%d")
     try:
         if os.path.exists(CACHE_FILE):
-            with open(CACHE_FILE, "r") as f:
+            with open(CACHE_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if data.get("date") == today_str:
                     return set(data.get("titles", []))
@@ -39,16 +35,10 @@ def _load_sent_cache():
 def _save_sent_cache(sent_set):
     today_str = time.strftime("%Y-%m-%d")
     try:
-        with open(CACHE_FILE, "w") as f:
+        with open(CACHE_FILE, "w", encoding="utf-8") as f:
             json.dump({"date": today_str, "titles": list(sent_set)}, f)
     except Exception:
         pass
-
-def _fetch_exchange_announcements(symbol="", max_age_mins=MAX_AGE_MINUTES):
-
-
-    return articles, debug_info
-
 
 def _fetch_market_news(symbol="", max_age_mins=MAX_AGE_MINUTES):
     feeds = [
@@ -94,7 +84,6 @@ def _fetch_market_news(symbol="", max_age_mins=MAX_AGE_MINUTES):
 
     return articles
 
-
 def build_news_and_filings_alert(symbol="", max_age_mins=MAX_AGE_MINUTES):
     clean_sym = symbol.strip().upper()
 
@@ -106,6 +95,7 @@ def build_news_and_filings_alert(symbol="", max_age_mins=MAX_AGE_MINUTES):
 
     sent_today = _load_sent_cache()
     new_lines = []
+    structured_updates = []
     seen_now = set()
 
     for art in combined:
@@ -114,14 +104,21 @@ def build_news_and_filings_alert(symbol="", max_age_mins=MAX_AGE_MINUTES):
             seen_now.add(art["title"])
 
             if art["source"] == "EVENT":
-                tag = "📊 [Event]"
+                tag = "\U0001F4CA [Event]"
             elif art["source"] == "FILING":
-                tag = "🏛️ [Filing]"
+                tag = "\U0001F3DB\uFE0F [Filing]"
             else:
-                tag = "📰 [News]"
+                tag = "\U0001F4F0 [News]"
 
-            inline_link = f" {art['link']}" if art.get("link") else ""
-            new_lines.append(f"• {tag} {art['title']} ({art['mins_ago']}m){inline_link}")
+            safe_title = html.escape(art["title"])
+            if art.get("link"):
+                safe_link = html.escape(art["link"], quote=True)
+                headline_html = f'<a href="{safe_link}">{safe_title}</a>'
+            else:
+                headline_html = safe_title
+
+            new_lines.append(f"\u2022 {tag} {headline_html} ({art['mins_ago']}m)")
+            structured_updates.append(art)
 
     debug = {
         "filing_raw_count": raw_filings,
@@ -135,10 +132,18 @@ def build_news_and_filings_alert(symbol="", max_age_mins=MAX_AGE_MINUTES):
 
     _save_sent_cache(sent_today)
 
-    # Send ALL updates in 1 single WhatsApp message (no item limit)
-    header = f"⚡ *All {len(new_lines)} New {clean_sym or 'NSE/BSE'} Events, Filings & News (Last {max_age_mins}m):*\n"
-    full_message = header + "\n".join(new_lines)
+    header = f"\u26A1 <b>All {len(new_lines)} New {html.escape(clean_sym or 'NSE/BSE')} Events, Filings &amp; News (Last {max_age_mins}m):</b>\n"
+    messages = []
+    current_chunk = header
 
-    return [full_message], new_lines, debug
-    
-    
+    for line in new_lines:
+        if len(current_chunk) + len(line) + 1 > 3800:
+            messages.append(current_chunk.strip())
+            current_chunk = line + "\n"
+        else:
+            current_chunk += line + "\n"
+
+    if current_chunk.strip():
+        messages.append(current_chunk.strip())
+
+    return messages, structured_updates, debug

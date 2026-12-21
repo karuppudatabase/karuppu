@@ -10,10 +10,6 @@ from logger_config import get_logger
 
 logger = get_logger(__name__)
 
-def your_function():
-    logger.info("Running inside separate file")
-
-
 CACHE_FILE = "/tmp/sent_news.json"
 MAX_AGE_MINUTES = 60
 
@@ -23,11 +19,12 @@ HEADERS = {
     "Referer": "https://nseindia.com",
 }
 
+
 def _load_sent_cache():
     today_str = time.strftime("%Y-%m-%d")
     try:
         if os.path.exists(CACHE_FILE):
-            with open(CACHE_FILE, "r") as f:
+            with open(CACHE_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if data.get("date") == today_str:
                     return set(data.get("titles", []))
@@ -35,13 +32,15 @@ def _load_sent_cache():
         pass
     return set()
 
+
 def _save_sent_cache(sent_set):
     today_str = time.strftime("%Y-%m-%d")
     try:
-        with open(CACHE_FILE, "w") as f:
+        with open(CACHE_FILE, "w", encoding="utf-8") as f:
             json.dump({"date": today_str, "titles": list(sent_set)}, f)
     except Exception:
         pass
+
 
 def _fetch_nse_announcements(symbol="", max_age_mins=MAX_AGE_MINUTES):
     nse_url = "https://nsearchives." + "nseindia.com" + "/content/RSS/Online_announcements.xml"
@@ -80,6 +79,7 @@ def _fetch_nse_announcements(symbol="", max_age_mins=MAX_AGE_MINUTES):
 
     return articles
 
+
 def _fetch_google_news(symbol="", max_age_mins=MAX_AGE_MINUTES):
     query = f"{symbol} share NSE when:1h" if symbol else "NSE stock market when:1h"
     encoded_q = urllib.parse.quote(query)
@@ -117,6 +117,7 @@ def _fetch_google_news(symbol="", max_age_mins=MAX_AGE_MINUTES):
 
     return articles
 
+
 def get_all_new_updates_messages(symbol="", max_age_mins=MAX_AGE_MINUTES):
     clean_sym = symbol.strip().upper()
 
@@ -132,8 +133,8 @@ def get_all_new_updates_messages(symbol="", max_age_mins=MAX_AGE_MINUTES):
     for art in combined:
         if art["title"] not in sent_today:
             sent_today.add(art["title"])
-            tag = "🏛️ [NSE]" if art["source"] == "NSE Filing" else "📰 [News]"
-            new_lines.append(f"• {tag} {art['title']} ({art['mins_ago']}m ago)")
+            tag = "\U0001F3DB\uFE0F [NSE]" if art["source"] == "NSE Filing" else "\U0001F4F0 [News]"
+            new_lines.append(f"\u2022 {tag} {art['title']} ({art['mins_ago']}m ago)")
 
     debug = {
         "nse_filings_matched": len(nse_items),
@@ -146,11 +147,9 @@ def get_all_new_updates_messages(symbol="", max_age_mins=MAX_AGE_MINUTES):
 
     _save_sent_cache(sent_today)
 
-    # Single WhatsApp message (up to 25 lines) so Vercel never hits the 10s timeout
-    header = f"⚡ *All New {clean_sym or 'NSE'} Updates (Last {max_age_mins}m):*\n"
+    header = f"\u26A1 All New {clean_sym or 'NSE'} Updates (Last {max_age_mins}m):\n"
     single_msg = header + "\n".join(new_lines[:25])
     if len(new_lines) > 25:
         single_msg += f"\n...and {len(new_lines) - 25} more updates."
 
     return [single_msg], new_lines, debug
-    

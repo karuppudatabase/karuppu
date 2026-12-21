@@ -101,4 +101,79 @@ logger.error("Error message", exc_info=True)
 
 4. **Open in your browser:**
    Visit `http://127.0.0.1:5000`
-   
+
+   # 📈 NSE Live Screener & Telegram Alert Engine (`karuppu`)
+
+A serverless Python Flask progressive web application (PWA) deployed on **Vercel** that scans all ~2,444 active mainboard equities on the **National Stock Exchange (NSE) of India**, tracks live prices between **₹100 and ₹1,000**, runs an **8-point technical & fundamental chart analysis**, and sends real-time formatted alerts directly to **Telegram**.
+
+🌐 **Live Production App:** [https://vercel.app](https://vercel.app)
+
+---
+
+## ✨ Core Features
+
+### 1. Full NSE Mainboard Coverage (`₹100 – ₹1,000` Filter)
+* **Automatic Equity Master Sync:** Downloads NSE's official `EQUITY_L.csv` daily (~2,444 active `EQ` stocks) and automatically blocks restricted/SME segments (`-ST`, `-BE`, `-SM`, `-RR`, `-BZ`, `IT`, `GC`).
+* **Smart Price Filtering:** Both the web dashboard (`/api/prices`) and Telegram alert scanner (`/api/check-alerts`) filter strictly for stocks trading between **₹100.00 and ₹1,000.00**.
+* **Fast Serverless Batching:** Scans **200 stocks per minute** (`BATCH_SIZE = 200`), cycling through all 2,444 NSE mainboard equities every ~13 minutes without hitting Vercel's execution timeout.
+
+### 2. Automated 5%–7% Gain Alerts & 8-Point Chart Scorer
+Whenever a stock priced between ₹100 and ₹1,000 reaches a **+5.0% to +7.0%** intraday gain, the backend evaluates **8 technical, volume, fundamental, and event conditions** before sending a Telegram alert:
+1. **Near Today's High:** Checks if the current price is within `1.5%` of the session's intraday high (`High to Current` rupee & percentage difference).
+2. **Intraday VWAP Support:** Verifies whether the stock is holding above its Volume-Weighted Average Price.
+3. **Buy vs. Sell Volume Pressure:** Calculates green vs. red 5-minute candle volume (`Buy Vol %` vs. `Sell Vol %`).
+4. **Volume Breakout:** Compares today's cumulative volume against the 4-day average session volume (`>= 1.2x`).
+5. **50 & 200 DMA Trend:** Checks daily closing alignment above the 50-day and 200-day moving averages.
+6. **14-Day RSI Momentum:** Flags healthy momentum (`50–72`) versus overbought (`>72`) or weak (`<50`) readings.
+7. **Market Cap Check:** Verifies company size (`>= ₹500 Cr`).
+8. **Clickable Corporate Event & Timestamp:** Searches company news and `yfinance` corporate actions for the latest **bonus, dividend, quarterly result, or order win**, attaching a clickable link and **IST date & time** (or Ex-Date).
+
+* **Verdict Badges:** Automatically classifies each alert as `🟢 STRONG CHART FIT (6–8/8)`, `🟡 MODERATE CHART FIT (3–5/8)`, or `🔴 WEAK / RISKY CHART FIT (0–2/8)`.
+* **Daily Deduplication:** Stores alerted symbols in `/tmp/alerted_stocks.json` so each qualifying stock alerts once per trading day.
+
+### 3. Breaking News & Corporate Filings Feed (`/api/check-news`)
+* Aggregates real-time RSS announcements from **Moneycontrol**, **Economic Times**, **Livemint**, and **Google News RSS**.
+* Delivers clickable HTML headlines to Telegram and the frontend news drawer while caching sent titles in `/tmp/sent_news.json`.
+
+### 4. Web Screener, Excel Import/Export & PWA Support
+* **Bulk Excel Upload & Export:** Import custom watchlists from `.xlsx` / `.xls` spreadsheets or export live filtered results to `NSE_Live_Screener.xlsx`.
+* **Installable PWA:** Dynamically generates `/icon-192.png`, `/icon-512.png`, and `/manifest.json` for mobile home-screen installation.
+
+---
+
+## 🛠️ Tech Stack
+
+* **Backend:** Python 3, Flask, `yfinance`, `requests`, `openpyxl`
+* **Messaging:** Telegram Bot API (`HTML` parse mode, lifetime free)
+* **Frontend:** Vanilla HTML/CSS/JavaScript (`templates/index.html`) with `localStorage` persistence
+* **Hosting & Scheduling:** GitHub + Vercel (`karuppu-peach.vercel.app`) + `cron-job.org`
+
+---
+
+## 🔑 Environment Variables (Vercel)
+
+Configure these keys under **Vercel Project Settings → Environment Variables**:
+
+* `TELEGRAM_BOT_TOKEN` — Your Telegram bot HTTP API token from `@BotFather`
+* `TELEGRAM_CHAT_ID` — Your numeric Telegram user or group chat ID
+
+---
+
+## 📡 API Endpoints
+
+* `GET /` — Live NSE ₹100–₹1,000 web screener dashboard
+* `GET /api/symbols` — Returns all ~2,444 filtered NSE mainboard `EQ` tickers
+* `POST /api/prices` — Fetches live 5m session quotes and filters to `₹100–₹1,000`
+* `GET /api/check-alerts` — Scans the next 200-stock batch for `+5% to +7%` movers, runs the 8-point chart & event analysis, and sends Telegram alerts
+* `GET /api/check-news?mins=60` — Fetches new corporate filings and market headlines and pushes clickable links to Telegram
+* `GET /api/test-tg` — Sends a test message to verify Telegram Bot connectivity
+* `POST /api/export` — Downloads the active screener table as `NSE_Live_Screener.xlsx`
+* `GET /api/logs` — Displays the last 100 buffered runtime log entries
+
+---
+
+## ⏱️ Recommended Cron Schedule (`cron-job.org`)
+
+* **Stock Breakout Scanner:** `GET https://vercel.app` — Every **1 minute** (Mon–Fri, 9:15 AM – 3:30 PM IST)
+* **News & Filings Scanner:** `GET https://vercel.app` — Every **15 minutes** (Mon–Fri, 8:30 AM – 6:00 PM IST)
+

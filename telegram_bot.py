@@ -1,0 +1,887 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+import html
+import os
+import re
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
+
+from logger_config import get_logger
+from nse_alerts import build_news_and_filings_alert
+import requests
+from stock_fetcher import get_all_nse_symbols
+import yfinance as yf
+
+logger = get_logger(__name__)
+
+TG_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+# Step 1: Mandatory Drawdown Range (-50% to -90% from All-Time High to Post-High Low)
+MIN_FALL_PCT = 50.0
+MAX_FALL_PCT = 90.0
+
+# 5-minute overall budget (290s safety buffer) & bulk download chunk size
+MAX_SCAN_SECONDS = 290
+DOWNLOAD_CHUNK_SIZE = 250
+MAX_WORKERS = 12
+
+_IS_SCANNING = False
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/rss+xml, application/xml, text/xml, */*",
+}
+
+# Comprehensive Multi-Channel Indian Financial, Business TV, Wire & Exchange Feeds (42 Channels)
+INDIAN_NEWS_CHANNELS = [
+    # Economic Times (5 Feeds)
+    ("Economic Times Markets", "https://economictimes." + "indiatimes.com" + "/markets/stocks/rssfeeds/2146842.cms"),
+    ("Economic Times Earnings", "https://economictimes." + "indiatimes.com" + "/markets/stocks/earnings/rssfeeds/2146846.cms"),
+    ("Economic Times Filings", "https://economictimes." + "indiatimes.com" + "/markets/stocks/announcements/rssfeeds/2146843.cms"),
+    ("Economic Times Top News", "https://economictimes." + "indiatimes.com" + "/rssfeedstopstories.cms"),
+    ("Economic Times Industry", "https://economictimes." + "indiatimes.com" + "/industry/rssfeeds/13352306.cms"),
+    # Moneycontrol (6 Feeds)
+    ("Moneycontrol Market Reports", "https://www." + "moneycontrol.com" + "/rss/marketreports.xml"),
+    ("Moneycontrol Announcements", "https://www." + "moneycontrol.com" + "/rss/announcements.xml"),
+    ("Moneycontrol Business", "https://www." + "moneycontrol.com" + "/rss/business.xml"),
+    ("Moneycontrol Latest News", "https://www." + "moneycontrol.com" + "/rss/latestnews.xml"),
+    ("Moneycontrol Results", "https://www." + "moneycontrol.com" + "/rss/results.xml"),
+    ("Moneycontrol Buzzing Stocks", "https://www." + "moneycontrol.com" + "/rss/buzzingstocks.xml"),
+    # LiveMint (4 Feeds)
+    ("LiveMint Markets", "https://www." + "livemint.com" + "/rss/markets"),
+    ("LiveMint Companies", "https://www." + "livemint.com" + "/rss/companies"),
+    ("LiveMint Money", "https://www." + "livemint.com" + "/rss/money"),
+    ("LiveMint Industry", "https://www." + "livemint.com" + "/rss/industry"),
+    # Business Standard (4 Feeds)
+    ("Business Standard Markets", "https://www." + "business-standard.com" + "/rss/markets-106.rss"),
+    ("Business Standard Companies", "https://www." + "business-standard.com" + "/rss/companies-101.rss"),
+    ("Business Standard Finance", "https://www." + "business-standard.com" + "/rss/finance-103.rss"),
+    ("Business Standard Latest", "https://www." + "business-standard.com" + "/rss/latest.rss"),
+    # Financial Express (3 Feeds)
+    ("Financial Express Market", "https://www." + "financialexpress.com" + "/market/feed/"),
+    ("Financial Express Business", "https://www." + "financialexpress.com" + "/business/feed/"),
+    ("Financial Express Industry", "https://www." + "financialexpress.com" + "/industry/feed/"),
+    # The Hindu BusinessLine & The Hindu (4 Feeds)
+    ("Hindu BusinessLine Markets", "https://www." + "thehindubusinessline.com" + "/markets/feeder/default.rss"),
+    ("Hindu BusinessLine Stocks", "https://www." + "thehindubusinessline.com" + "/markets/stock-markets/feeder/default.rss"),
+    ("Hindu BusinessLine Companies", "https://www." + "thehindubusinessline.com" + "/companies/feeder/default.rss"),
+    ("The Hindu Business", "https://www." + "thehindu.com" + "/business/feeder/default.rss"),
+    # TV & Digital Business Channels (8 Feeds)
+    ("CNBC TV18 Market", "https://www." + "cnbctv18.com" + "/commonfeeds/v1/cne/rss/market.xml"),
+    ("CNBC TV18 Business", "https://www." + "cnbctv18.com" + "/commonfeeds/v1/cne/rss/business.xml"),
+    ("NDTV Profit Markets", "https://www." + "ndtvprofit.com" + "/stories.rss"),
+    ("Zee Business Markets", "https://www." + "zeebiz.com" + "/markets/rss.xml"),
+    ("Zee Business Companies", "https://www." + "zeebiz.com" + "/companies/rss.xml"),
+    ("Business Today Markets", "https://www." + "businesstoday.in" + "/rssfeeds/?id=0,1"),
+    ("News18 Business", "https://www." + "news18.com" + "/commonfeeds/v1/eng/rss/business.xml"),
+    ("Firstpost Business", "https://www." + "firstpost.com" + "/commonfeeds/v1/mfp/rss/business.xml"),
+    # National News & Wire Channels (4 Feeds)
+    ("Times of India Business", "https://timesofindia." + "indiatimes.com" + "/rssfeeds/1898055.cms"),
+    ("Indian Express Business", "https://" + "indianexpress.com" + "/section/business/feed/"),
+    ("Hindustan Times Business", "https://www." + "hindustantimes.com" + "/feeds/rss/business/rssfeed.xml"),
+    ("India Today Business", "https://www." + "indiatoday.in" + "/rss/1206513"),
+    # Dedicated Stock Market Portals & Official Exchange/Regulator Feeds (4 Feeds)
+    ("Investing.com India News", "https://in." + "investing.com" + "/rss/news.rss"),
+    ("Goodreturns Market News", "https://www." + "goodreturns.in" + "/rss/feeds/business-news-fb.xml"),
+    ("NSE Corporate Filings", "https://nsearchives." + "nseindia.com" + "/content/RSS/Online_announcements.xml"),
+    ("SEBI Regulatory Updates", "https://www." + "sebi.gov.in" + "/sebirss.xml"),
+]
+
+# Multi-Channel Google News Queries (No time restriction — checks all available news)
+GOOGLE_NEWS_CHANNEL_QUERIES = [
+    '"{sym}" NSE OR BSE share OR stock',
+    '"{sym}" order OR dividend OR profit OR approval OR contract',
+]
+
+GOOD_NEWS_KEYWORDS = (
+    "ORDER", "ORDERS", "CONTRACT", "WORK ORDER", "LETTER OF AWARD", "LOA",
+    "BAG", "BAGS", "BAGGED", "WIN", "WINS", "WON", "SECURED", "SECURES",
+    "PROFIT", "NET PROFIT", "PROFIT JUMPS", "PROFIT SURGES", "PROFIT RISES",
+    "REVENUE GROWTH", "STRONG Q1", "STRONG Q2", "STRONG Q3", "STRONG Q4",
+    "DIVIDEND", "INTERIM DIVIDEND", "FINAL DIVIDEND", "SPECIAL DIVIDEND",
+    "BONUS", "BONUS ISSUE", "STOCK SPLIT", "BUYBACK",
+    "APPROVAL", "APPROVED", "NOD", "CLEARANCE", "LICENSE", "PATENT",
+    "PARTNERSHIP", "TIE-UP", "TIE UP", "JOINT VENTURE", "JV", "MOU",
+    "ACQUISITION", "ACQUIRES", "EXPANSION", "COMMISSIONED", "LAUNCH",
+    "UPGRADE", "UPGRADED", "TARGET", "BUY RATING", "OUTPERFORM",
+    "SURGE", "SURGES", "RALLY", "RALLIES", "JUMPS", "SOARS", "GAINS",
+    "PROMOTER BUYS", "STAKE HIKE", "FII", "DII", "INVESTMENT", "FUND RAISE",
+    "DEBT FREE", "DEBT REDUCTION", "TURNAROUND", "RECORD HIGH", "52-WEEK HIGH",
+)
+
+BAD_NEWS_KEYWORDS = (
+    "LOSS", "NET LOSS", "PROFIT FALLS", "PROFIT DROPS", "PROFIT SLUMPS",
+    "PROFIT DECLINES", "REVENUE FALLS", "WEAK Q1", "WEAK Q2", "WEAK Q3", "WEAK Q4",
+    "PENALTY", "FINE", "RAID", "ED RAID", "IT RAID", "INCOME TAX",
+    "FRAUD", "DEFAULT", "DEFAULTS", "INSOLVENCY", "NCLT", "BANKRUPTCY",
+    "DOWNGRADE", "DOWNGRADED", "SELL RATING", "UNDERPERFORM",
+    "CRASH", "CRASHES", "PLUNGES", "TANKS", "SLUMPS", "TUMBLES", "FALLS", "DROPS",
+    "RESIGNS", "RESIGNATION", "TERMINATION", "CANCELLED", "CANCELED",
+    "FIRE", "ACCIDENT", "SHUTDOWN", "CLOSURE", "STRIKE", "LAWSUIT", "SUIT",
+    "SHOW CAUSE", "INVESTIGATION", "PROBE", "SUSPENDED", "DELIST",
+    "LOWER CIRCUIT", "PROMOTER SELLS", "STAKE SALE", "OFS",
+)
+
+
+def _is_good_news(title: str) -> bool:
+    """Returns True only if the headline reflects positive/good news and no negative triggers."""
+    upper = title.upper()
+    if any(bad in upper for bad in BAD_NEWS_KEYWORDS):
+        return False
+    return any(good in upper for good in GOOD_NEWS_KEYWORDS)
+
+
+def _symbol_in_text(sym: str, upper_text: str) -> bool:
+    """Matches exact symbol token in headline to avoid false substring hits."""
+    pattern = r"(?<![A-Z0-9])" + re.escape(sym.upper()) + r"(?![A-Z0-9])"
+    return bool(re.search(pattern, upper_text))
+
+
+def _fetch_channel_items(channel_name, feed_url):
+    """Fetches a single RSS news channel with NO time restriction."""
+    items_out = []
+    try:
+        res = requests.get(feed_url, headers=HEADERS, timeout=6)
+        if res.status_code != 200:
+            return items_out
+        root = ET.fromstring(res.text)
+        for item in root.findall("./channel/item"):
+            raw_title = (item.findtext("title") or "").strip()
+            raw_link = (item.findtext("link") or "").strip()
+            pub_str = (item.findtext("pubDate") or "").strip()
+            if not raw_title:
+                continue
+            dt_ist = None
+            if pub_str:
+                try:
+                    dt_ist = parsedate_to_datetime(pub_str).astimezone(IST)
+                except Exception:
+                    dt_ist = None
+            items_out.append({
+                "channel": channel_name,
+                "title": raw_title,
+                "upper_title": raw_title.upper(),
+                "link": raw_link,
+                "dt_ist": dt_ist,
+            })
+    except Exception:
+        pass
+    return items_out
+
+
+def _prefetch_all_news_channels():
+    """Fetches all 42 Indian financial news channels & exchange feeds in parallel (no time limit)."""
+    all_items = []
+    active_channels = set()
+
+    with ThreadPoolExecutor(max_workers=16) as executor:
+        futures = {
+            executor.submit(_fetch_channel_items, name, url): name
+            for name, url in INDIAN_NEWS_CHANNELS
+        }
+        for future in as_completed(futures):
+            ch_name = futures[future]
+            try:
+                res = future.result()
+                if res:
+                    active_channels.add(ch_name)
+                    all_items.extend(res)
+            except Exception:
+                continue
+
+    all_items.sort(
+        key=lambda x: x["dt_ist"] if x["dt_ist"] is not None else datetime.min.replace(tzinfo=IST),
+        reverse=True,
+    )
+    return all_items, sorted(list(active_channels))
+
+
+def _tg_api(method, payload=None):
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        return None
+    try:
+        base_url = "https://" + "api." + "telegram.org" + "/bot"
+        url = f"{base_url}{TG_BOT_TOKEN}/{method}"
+        res = requests.post(url, json=payload or {}, timeout=8)
+        if res.status_code == 200:
+            return res.json().get("result")
+    except Exception as e:
+        logger.error(f"Telegram {method} error: {e}")
+    return None
+
+
+def _get_alerted_from_telegram():
+    """Reads today's already-hit stocks from the pinned Telegram message."""
+    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    symbols = []
+    seen = set()
+
+    chat_info = None
+    for _ in range(2):
+        chat_info = _tg_api("getChat", {"chat_id": TG_CHAT_ID})
+        if chat_info is not None:
+            break
+        time.sleep(0.3)
+
+    if chat_info is None:
+        return None, None
+
+    pinned = chat_info.get("pinned_message") or {}
+    pinned_text = pinned.get("text") or ""
+    pinned_id = pinned.get("message_id") if "ALERTED_" in pinned_text else None
+
+    if f"ALERTED_{today_str}:" in pinned_text:
+        raw_list = pinned_text.split(f"ALERTED_{today_str}:", 1)[1].strip()
+        if raw_list and raw_list != "None":
+            for tok in raw_list.split(","):
+                clean = tok.strip().upper()
+                if clean and clean not in seen:
+                    seen.add(clean)
+                    symbols.append(clean)
+
+    return symbols, pinned_id
+
+
+def _sync_alerted_to_telegram(symbols_list, pinned_id=None):
+    """Updates the single pinned Telegram message in-place so hit stocks never repeat."""
+    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    ordered_syms = list(dict.fromkeys(symbols_list))
+    joined = ", ".join(ordered_syms) if ordered_syms else "None"
+    tracker_text = f"📋 ALERTED_{today_str}: {joined}"
+
+    if pinned_id:
+        _tg_api(
+            "editMessageText",
+            {
+                "chat_id": TG_CHAT_ID,
+                "message_id": pinned_id,
+                "text": tracker_text[:4096],
+            },
+        )
+    else:
+        sent = _tg_api(
+            "sendMessage",
+            {
+                "chat_id": TG_CHAT_ID,
+                "text": tracker_text[:4096],
+                "disable_notification": True,
+            },
+        )
+        if sent and sent.get("message_id"):
+            _tg_api(
+                "pinChatMessage",
+                {
+                    "chat_id": TG_CHAT_ID,
+                    "message_id": sent["message_id"],
+                    "disable_notification": True,
+                },
+            )
+
+
+def send_telegram_alert(message):
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        logger.error("Telegram credentials missing")
+        return False
+    res = _tg_api(
+        "sendMessage",
+        {
+            "chat_id": TG_CHAT_ID,
+            "text": message[:4096],
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        },
+    )
+    return bool(res)
+
+
+def _get_nifty_regime():
+    try:
+        nifty = yf.Ticker("^NSEI").history(period="2d", interval="1d")
+        if len(nifty) >= 2:
+            prev_c = float(nifty["Close"].iloc[-2])
+            curr_c = float(nifty["Close"].iloc[-1])
+            pct = round(((curr_c - prev_c) / prev_c) * 100, 2) if prev_c else 0.0
+            tag = (
+                f"🟢 Nifty 50: {curr_c:,.1f} ({pct:+.2f}%)"
+                if pct >= 0
+                else f"🔴 Nifty 50: {curr_c:,.1f} ({pct:+.2f}%)"
+            )
+            return tag
+    except Exception:
+        pass
+    return "🟡 Nifty 50: Neutral"
+
+
+def _evaluate_step1_from_daily_df(daily_df, current_price):
+    """
+    STEP 1 GATE (All-time history check with no price cap):
+    1. Listing Price -> All-Time High (Peak)
+    2. All-Time High -> Lowest Post-Peak Low
+    3. Checks if Peak-to-Low drop is between -50% and -90%.
+    """
+    try:
+        valid = daily_df[
+            (daily_df["High"] > 0) & (daily_df["Low"] > 0) & (daily_df["Close"] > 0)
+        ]
+        if valid.empty:
+            return False, 0.0, "", valid
+
+        first_row = valid.iloc[0]
+        list_date = valid.index[0].strftime("%d %b %Y")
+        init_price = (
+            float(first_row["Open"])
+            if first_row["Open"] > 0
+            else float(first_row["Close"])
+        )
+        init_price = round(init_price, 2)
+
+        peak_idx = valid["High"].idxmax()
+        peak_high = round(float(valid.loc[peak_idx, "High"]), 2)
+        peak_date = peak_idx.strftime("%d %b %Y")
+
+        if current_price > peak_high:
+            peak_high = round(float(current_price), 2)
+            peak_date = datetime.now(IST).strftime("%d %b %Y")
+            post_peak = valid.iloc[-1:]
+        else:
+            post_peak = valid.loc[peak_idx:]
+
+        rise_from_list_pct = (
+            round(((peak_high - init_price) / init_price) * 100, 1)
+            if init_price > 0
+            else 0.0
+        )
+
+        low_idx = post_peak["Low"].idxmin()
+        post_peak_low = round(float(post_peak.loc[low_idx, "Low"]), 2)
+        low_date = low_idx.strftime("%d %b %Y")
+
+        if 0 < current_price < post_peak_low:
+            post_peak_low = round(float(current_price), 2)
+            low_date = datetime.now(IST).strftime("%d %b %Y")
+
+        drop_rs = round(peak_high - post_peak_low, 2)
+        peak_to_low_fall_pct = (
+            round((drop_rs / peak_high) * 100, 2) if peak_high > 0 else 0.0
+        )
+
+        if not (MIN_FALL_PCT <= peak_to_low_fall_pct <= MAX_FALL_PCT):
+            return False, peak_to_low_fall_pct, "", valid
+
+        recovery_from_low_pct = (
+            round(((current_price - post_peak_low) / post_peak_low) * 100, 1)
+            if post_peak_low > 0
+            else 0.0
+        )
+
+        summary = (
+            f"🏛️ <b>Listing → Peak:</b> ₹{init_price:,.2f} ({list_date}) → ₹{peak_high:,.2f} ({peak_date}) [+{rise_from_list_pct}%]\n"
+            f"  ✅ <b>Step 1 Pass (Peak → Post-High Low):</b> ₹{peak_high:,.2f} → ₹{post_peak_low:,.2f} ({low_date}) "
+            f"[<b>-{peak_to_low_fall_pct}%</b> | -₹{drop_rs:,.2f}]\n"
+            f"  📍 <b>Live Price vs Post-High Low:</b> ₹{current_price:,.2f} ({recovery_from_low_pct:+.1f}% from that low)"
+        )
+        return True, peak_to_low_fall_pct, summary, valid
+    except Exception:
+        return False, 0.0, "", daily_df
+
+
+def _check_step2_good_news_anytime(sym, prefetched_channel_items=None):
+    """
+    STEP 2 GATE: Extracts GOOD NEWS across all 42 Indian news channels,
+    NSE/SEBI filings, and multi-query Google News RSS with NO time restriction.
+    """
+    nse_host = "https://www." + "nseindia.com" + "/get-quotes/equity?symbol="
+    nse_url = f"{nse_host}{urllib.parse.quote(sym)}"
+
+    matched_headlines = []
+    seen_titles = set()
+    matched_channels = []
+
+    # 1. Check all 42 pre-fetched Indian Financial News Channels & Exchange Feeds (no date limit)
+    for art in prefetched_channel_items or []:
+        if not _symbol_in_text(sym, art["upper_title"]):
+            continue
+        if not _is_good_news(art["title"]):
+            continue
+
+        norm_key = art["upper_title"][:70]
+        if norm_key in seen_titles:
+            continue
+        seen_titles.add(norm_key)
+
+        ts_ist = (
+            art["dt_ist"].strftime("%d-%b-%Y %I:%M %p IST")
+            if art.get("dt_ist") is not None
+            else "Latest"
+        )
+        safe_title = html.escape(art["title"])
+        safe_channel = html.escape(art["channel"])
+        target_url = art["link"] if art["link"].startswith("http") else nse_url
+        safe_link = html.escape(target_url, quote=True)
+
+        if art["channel"] not in matched_channels:
+            matched_channels.append(art["channel"])
+
+        matched_headlines.append(
+            f'🟢 [<b>{safe_channel}</b>] <a href="{safe_link}">{safe_title}</a> [{ts_ist}]'
+        )
+        if len(matched_headlines) >= 4:
+            break
+
+    # 2. Check Multi-Query Google News RSS (no date limit) if fewer than 4 found
+    if len(matched_headlines) < 4:
+        rss_host = "https://news." + "google.com" + "/rss/search?q="
+        for q_template in GOOGLE_NEWS_CHANNEL_QUERIES:
+            if len(matched_headlines) >= 4:
+                break
+            query = urllib.parse.quote(q_template.format(sym=sym))
+            url = f"{rss_host}{query}&hl=en-IN&gl=IN&ceid=IN:en"
+
+            try:
+                res = requests.get(url, headers=HEADERS, timeout=5)
+                if res.status_code != 200:
+                    continue
+                root = ET.fromstring(res.text)
+                for item in root.findall("./channel/item")[:15]:
+                    raw_title = (item.findtext("title") or "").strip()
+                    raw_link = (item.findtext("link") or "").strip()
+                    pub_str = (item.findtext("pubDate") or "").strip()
+
+                    if not raw_title:
+                        continue
+
+                    low_title = raw_title.lower()
+                    if any(
+                        junk in low_title
+                        for junk in [
+                            "interactive stock chart",
+                            "quote - yahoo",
+                            "stock price, news, quote",
+                            "stock splits history",
+                        ]
+                    ):
+                        continue
+
+                    if " - " in raw_title:
+                        headline_clean, source_channel = raw_title.rsplit(" - ", 1)
+                    else:
+                        headline_clean, source_channel = raw_title, "Google News"
+
+                    if not _is_good_news(headline_clean):
+                        continue
+
+                    norm_key = headline_clean.upper()[:70]
+                    if norm_key in seen_titles:
+                        continue
+                    seen_titles.add(norm_key)
+
+                    if source_channel not in matched_channels:
+                        matched_channels.append(source_channel)
+
+                    ts_ist = "Recent"
+                    if pub_str:
+                        try:
+                            dt_ist = parsedate_to_datetime(pub_str).astimezone(IST)
+                            ts_ist = dt_ist.strftime("%d-%b-%Y %I:%M %p IST")
+                        except Exception:
+                            pass
+
+                    safe_title = html.escape(headline_clean)
+                    safe_channel = html.escape(source_channel)
+                    target_url = raw_link if raw_link.startswith("http") else nse_url
+                    safe_link = html.escape(target_url, quote=True)
+
+                    matched_headlines.append(
+                        f'🟢 [<b>{safe_channel}</b>] <a href="{safe_link}">{safe_title}</a> [{ts_ist}]'
+                    )
+                    if len(matched_headlines) >= 4:
+                        break
+            except Exception:
+                continue
+
+    # 3. Fallback to nse_alerts.py corporate events & filings helper (wide window, no time restriction)
+    if not matched_headlines:
+        try:
+            _, updates, _ = build_news_and_filings_alert(symbol=sym, max_age_mins=525600)
+            for item in updates:
+                if not _is_good_news(item.get("title", "")):
+                    continue
+
+                if "NSE/BSE Filing" not in matched_channels:
+                    matched_channels.append("NSE/BSE Filing")
+
+                mins_ago = item.get("mins_ago", 0)
+                safe_title = html.escape(item["title"])
+                link = item.get("link") or nse_url
+                safe_link = html.escape(link, quote=True)
+                matched_headlines.append(
+                    f'🟢 [<b>NSE/BSE Filing</b>] <a href="{safe_link}">{safe_title}</a> ({mins_ago}m ago)'
+                )
+                break
+        except Exception:
+            pass
+
+    if not matched_headlines:
+        return False, "", []
+
+    joined_news = "\n    ".join(matched_headlines) + f'\n    🔗 <a href="{nse_url}">NSE Live Quote</a>'
+    return True, joined_news, matched_channels
+
+
+def _calc_wilder_rsi(closes, period=14):
+    delta = closes.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+    avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    rs = avg_gain / avg_loss
+    return round(float((100 - (100 / (1 + rs))).iloc[-1]), 1)
+
+
+def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_channel_items):
+    """
+    Runs Step 2 (Unrestricted-Time Multi-Channel Good News Check) and Step 3 (Display-only State Build).
+    """
+    has_news, news_str, matched_channels = _check_step2_good_news_anytime(
+        sym, prefetched_channel_items=prefetched_channel_items
+    )
+    if not has_news:
+        return None
+
+    ticker = f"{sym}.NS"
+    tkr = yf.Ticker(ticker)
+
+    intraday = tkr.history(period="2d", interval="1m")
+    intraday = intraday.dropna(subset=["Close"]) if not intraday.empty else intraday
+
+    latest_daily = valid_daily.iloc[-1]
+    prev_daily = valid_daily.iloc[-2] if len(valid_daily) >= 2 else latest_daily
+    price = round(float(latest_daily["Close"]), 2)
+    day_high = round(float(latest_daily["High"]), 2)
+    day_low = round(float(latest_daily["Low"]), 2)
+    prev_close = float(prev_daily["Close"])
+
+    states = []
+
+    if not intraday.empty:
+        if intraday.index.tz is None:
+            intraday.index = intraday.index.tz_localize("UTC").tz_convert("Asia/Kolkata")
+        else:
+            intraday.index = intraday.index.tz_convert("Asia/Kolkata")
+
+        dates = sorted(list(set(intraday.index.date)))
+        latest_day = intraday[intraday.index.date == dates[-1]]
+        if not latest_day.empty:
+            price = round(float(latest_day["Close"].iloc[-1]), 2)
+            day_high = round(float(latest_day["High"].max()), 2)
+            day_low = round(float(latest_day["Low"].min()), 2)
+
+        typical = (latest_day["High"] + latest_day["Low"] + latest_day["Close"]) / 3.0
+        tot_vol = float(latest_day["Volume"].sum())
+        vwap = (
+            round(float((typical * latest_day["Volume"]).sum() / tot_vol), 2)
+            if tot_vol > 0
+            else price
+        )
+        vwap_diff = round(((price - vwap) / vwap) * 100, 2) if vwap > 0 else 0.0
+        vwap_state = "Above VWAP" if price >= vwap else "Below VWAP"
+
+        green_candles = latest_day[latest_day["Close"] >= latest_day["Open"]]
+        red_candles = latest_day[latest_day["Close"] < latest_day["Open"]]
+        green_vol = float(green_candles["Volume"].sum())
+        red_vol = float(red_candles["Volume"].sum())
+        buy_val_cr = round(
+            float((green_candles["Close"] * green_candles["Volume"]).sum()) / 1e7, 2
+        )
+        sell_val_cr = round(
+            float((red_candles["Close"] * red_candles["Volume"]).sum()) / 1e7, 2
+        )
+        total_turnover_cr = round(buy_val_cr + sell_val_cr, 2)
+
+        combined_vol = green_vol + red_vol
+        buy_pct = int(round((green_vol / combined_vol) * 100)) if combined_vol > 0 else 50
+        sell_pct = 100 - buy_pct
+
+        prev_vols = [
+            float(intraday[intraday.index.date == d]["Volume"].sum()) for d in dates[:-1]
+        ]
+        avg_prev_vol = (sum(prev_vols) / len(prev_vols)) if prev_vols else 0
+        rvol = round(tot_vol / avg_prev_vol, 1) if avg_prev_vol > 0 else 1.0
+    else:
+        tot_vol = float(latest_daily.get("Volume", 0))
+        vwap = price
+        vwap_diff = 0.0
+        vwap_state = "N/A (Daily)"
+        green_vol = tot_vol if price >= float(latest_daily["Open"]) else 0
+        red_vol = tot_vol if price < float(latest_daily["Open"]) else 0
+        buy_val_cr = round((price * green_vol) / 1e7, 2)
+        sell_val_cr = round((price * red_vol) / 1e7, 2)
+        total_turnover_cr = round(buy_val_cr + sell_val_cr, 2)
+        buy_pct = 100 if green_vol > 0 else 0
+        sell_pct = 100 - buy_pct
+        avg_20d_vol = float(valid_daily["Volume"].tail(20).mean()) if len(valid_daily) >= 2 else 0
+        rvol = round(tot_vol / avg_20d_vol, 1) if avg_20d_vol > 0 else 1.0
+
+    # 1. Day High Proximity State
+    diff_rs = round(price - day_high, 2)
+    diff_pct = round(((price - day_high) / day_high) * 100, 2) if day_high else 0.0
+    states.append(f"    • Day High Dist: {diff_pct}% (₹{diff_rs})")
+
+    day_range = day_high - day_low
+    pos_in_range = ((price - day_low) / day_range * 100) if day_range > 0 else 100.0
+    high_hint = "🟢 HIGH" if pos_in_range >= 75 else "🟢"
+    low_hint = "🔴 LOW" if pos_in_range <= 25 else "🔴"
+
+    # 2. VWAP State
+    states.append(f"    • VWAP State: {vwap_state} (₹{vwap} | {vwap_diff:+.2f}%)")
+
+    # 3. Volume Flow State
+    buy_hint = "🟢 HIGH" if buy_pct >= sell_pct else "🔴 LOW"
+    sell_hint = "🟢 HIGH" if sell_pct > buy_pct else "🔴 LOW"
+    states.append(
+        f"    • Volume Flow: {buy_pct}% Buy / {sell_pct}% Sell (Turnover: ₹{total_turnover_cr} Cr)"
+    )
+
+    # 4. Relative Volume State
+    states.append(f"    • Relative Vol: {rvol}x vs Prior Avg")
+
+    # 5. 50 & 200 DMA State
+    closes = valid_daily["Close"].dropna()
+    if len(closes) >= 50:
+        dma50 = round(float(closes.tail(50).mean()), 2)
+        dma200 = round(float(closes.tail(200).mean()), 2) if len(closes) >= 200 else dma50
+        dma_status = (
+            "Above 50 & 200 DMA"
+            if (price > dma50 and price > dma200)
+            else ("Above 50 DMA" if price > dma50 else "Below 50/200 DMA")
+        )
+        states.append(f"    • DMA State: {dma_status} (50D: ₹{dma50} | 200D: ₹{dma200})")
+    else:
+        states.append("    • DMA State: Data Limited")
+
+    # 6. 14D Wilder RSI State
+    if len(closes) >= 15:
+        rsi = _calc_wilder_rsi(closes, 14)
+        rsi_tag = "Overbought" if rsi > 70 else ("Oversold" if rsi < 30 else "Neutral/Momentum")
+        states.append(f"    • 14D RSI: {rsi} ({rsi_tag})")
+    else:
+        states.append("    • 14D RSI: N/A")
+
+    # 7. Market Cap State
+    try:
+        mcap_raw = getattr(tkr.fast_info, "market_cap", 0) or 0
+        mcap_cr = round(mcap_raw / 1e7, 1)
+    except Exception:
+        mcap_cr = 0
+    states.append(f"    • Market Cap: ₹{mcap_cr:,.1f} Cr")
+
+    # 8. 52-Week High/Low State
+    hist_1y = valid_daily.tail(252)
+    if not hist_1y.empty:
+        high_52w = round(float(hist_1y["High"].max()), 2)
+        low_52w = round(float(hist_1y["Low"].min()), 2)
+        dist_52w = round(((price - high_52w) / high_52w) * 100, 1) if high_52w > 0 else 0.0
+        states.append(f"    • 52W Range: ₹{low_52w} – ₹{high_52w} ({dist_52w}% from 52W High)")
+
+    pct_today = round(((price - prev_close) / prev_close) * 100, 2) if prev_close else 0.0
+
+    block = (
+        f"• <b>{sym}</b> ({pct_today:+.2f}% today) | Live: ₹{price}\n"
+        f"  {listing_summary}\n"
+        f"  ✅ <b>Step 2 Pass ({len(matched_channels)} Good News Channel(s) - All Time):</b>\n    {news_str}\n"
+        f"  {high_hint} Today High: ₹{day_high} | {low_hint} Today Low: ₹{day_low}\n"
+        f"  {buy_hint} Buy Vol: {int(green_vol):,} ({buy_pct}%) | Val: ₹{buy_val_cr} Cr\n"
+        f"  {sell_hint} Sell Vol: {int(red_vol):,} ({sell_pct}%) | Val: ₹{sell_val_cr} Cr\n"
+        "  📊 <b>Current Stock State (Display Only):</b>\n"
+        + "\n".join(states)
+    )
+    return {
+        "symbol": sym,
+        "fall_pct": fall_pct,
+        "live_price": price,
+        "channels": matched_channels,
+        "block": block,
+    }
+
+
+def run_price_gain_scanner():
+    global _IS_SCANNING
+
+    if _IS_SCANNING:
+        return {
+            "status": "skipped",
+            "reason": "Full NSE scan is already running in progress.",
+        }
+
+    _IS_SCANNING = True
+    scan_start = time.time()
+    now_ist = datetime.now(IST)
+
+    try:
+        all_syms = get_all_nse_symbols()
+        alerted_list, pinned_id = _get_alerted_from_telegram()
+        if alerted_list is None:
+            return {
+                "status": "skipped",
+                "reason": "Telegram API unreachable; skipped to protect duplicate guard.",
+            }
+
+        already_alerted = set(alerted_list)
+        nifty_banner = _get_nifty_regime()
+
+        # Pre-fetch all 42 Indian financial news channels & exchange feeds once upfront (no time limit)
+        prefetched_channel_items, active_channels = _prefetch_all_news_channels()
+
+        pending_syms = [s for s in all_syms if s not in already_alerted]
+
+        step1_candidates = []
+        scanned_count = 0
+
+        # PHASE 1: Scan ALL NSE stocks (no batch slice, no price restriction)
+        for i in range(0, len(pending_syms), DOWNLOAD_CHUNK_SIZE):
+            if time.time() - scan_start > MAX_SCAN_SECONDS * 0.70:
+                logger.warning("Reached 70% time budget during historical download; moving to Phase 2.")
+                break
+
+            chunk = pending_syms[i : i + DOWNLOAD_CHUNK_SIZE]
+            tickers = [f"{s}.NS" for s in chunk]
+
+            try:
+                bulk_df = yf.download(
+                    tickers,
+                    period="max",
+                    interval="1d",
+                    group_by="ticker",
+                    threads=True,
+                    progress=False,
+                )
+            except Exception as dl_err:
+                logger.error(f"Chunk download error: {dl_err}")
+                continue
+
+            for sym in chunk:
+                scanned_count += 1
+                ticker = f"{sym}.NS"
+                try:
+                    sub = bulk_df[ticker] if len(chunk) > 1 else bulk_df
+                    sub = sub.dropna(subset=["Close"])
+                    if sub.empty:
+                        continue
+
+                    current_price = round(float(sub["Close"].iloc[-1]), 2)
+                    if current_price <= 0:
+                        continue
+
+                    passed_step1, fall_pct, listing_summary, valid_daily = (
+                        _evaluate_step1_from_daily_df(sub, current_price)
+                    )
+                    if passed_step1:
+                        step1_candidates.append(
+                            (sym, valid_daily, listing_summary, fall_pct)
+                        )
+                except Exception:
+                    continue
+
+        # PHASE 2: Parallel Step 2 (Unrestricted Good News Check) & Step 3 (State Build)
+        triggered = []
+        alert_blocks = []
+
+        if step1_candidates:
+            with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+                future_to_sym = {
+                    executor.submit(
+                        _process_candidate,
+                        sym,
+                        valid_daily,
+                        listing_summary,
+                        fall_pct,
+                        prefetched_channel_items,
+                    ): sym
+                    for sym, valid_daily, listing_summary, fall_pct in step1_candidates
+                }
+
+                for future in as_completed(future_to_sym):
+                    if time.time() - scan_start > MAX_SCAN_SECONDS:
+                        logger.warning("Reached 5-minute ceiling; flushing collected alerts.")
+                        break
+
+                    sym = future_to_sym[future]
+                    try:
+                        res = future.result()
+                        if not res:
+                            continue
+
+                        fresh_list, fresh_pinned_id = _get_alerted_from_telegram()
+                        if fresh_list is not None:
+                            pinned_id = fresh_pinned_id or pinned_id
+                            if sym in fresh_list:
+                                already_alerted.update(fresh_list)
+                                continue
+                            for s in fresh_list:
+                                if s not in already_alerted:
+                                    already_alerted.add(s)
+                                    alerted_list.append(s)
+
+                        already_alerted.add(sym)
+                        alerted_list.append(sym)
+                        _sync_alerted_to_telegram(alerted_list, pinned_id=pinned_id)
+
+                        triggered.append(
+                            {
+                                "symbol": sym,
+                                "peak_to_low_fall": f"-{res['fall_pct']}%",
+                                "live_price": res["live_price"],
+                                "channels": res["channels"],
+                            }
+                        )
+                        alert_blocks.append((res["fall_pct"], res["block"]))
+                    except Exception:
+                        continue
+
+        if alert_blocks:
+            alert_blocks.sort(key=lambda x: x[0], reverse=True)
+            triggered.sort(
+                key=lambda x: float(x["peak_to_low_fall"].strip("-%")), reverse=True
+            )
+
+            header = (
+                f"📉 <b>Full NSE Scan ({len(active_channels)} Active News Channels): "
+                f"Peak-to-Low (-50% to -90%) + Good News (+{len(alert_blocks)} New | Total Today: {len(alerted_list)})</b>\n"
+                f"{nifty_banner}\n\n"
+            )
+            current_msg = header
+            for _, block in alert_blocks:
+                if len(current_msg) + len(block) + 2 > 3000:
+                    send_telegram_alert(current_msg.strip())
+                    time.sleep(0.4)
+                    current_msg = block + "\n\n"
+                else:
+                    current_msg += block + "\n\n"
+            if current_msg.strip():
+                send_telegram_alert(current_msg.strip())
+
+        elapsed_sec = round(time.time() - scan_start, 1)
+        return {
+            "status": "ok",
+            "time_ist": now_ist.strftime("%H:%M:%S"),
+            "elapsed_seconds": elapsed_sec,
+            "nifty": nifty_banner,
+            "news_channels_configured": len(INDIAN_NEWS_CHANNELS),
+            "news_channels_active": active_channels,
+            "news_items_extracted": len(prefetched_channel_items),
+            "total_nse_symbols": len(all_syms),
+            "symbols_scanned": scanned_count,
+            "step1_deep_fall_matches": len(step1_candidates),
+            "new_alerts_sent": triggered,
+            "total_alerted_today": len(alerted_list),
+        }
+    finally:
+        _IS_SCANNING = False

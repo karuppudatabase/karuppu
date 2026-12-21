@@ -7,10 +7,6 @@ from logger_config import get_logger
 
 logger = get_logger(__name__)
 
-def your_function():
-    logger.info("Running inside separate file")
-    
-
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "application/rss+xml, application/xml, text/xml, text/html, */*",
@@ -24,8 +20,10 @@ EVENT_KEYWORDS = (
     "RIGHTS ISSUE", "FUND RAISE", "QIP", "AGM", "EGM", "RECORD DATE", "EX-DATE"
 )
 
+
 def is_corporate_event(title_upper: str) -> bool:
     return any(kw in title_upper for kw in EVENT_KEYWORDS)
+
 
 def fetch_corporate_events_and_filings(symbol="", max_age_mins=120):
     """Fetches quarterly results, dividends, bonus, splits & exchange announcements."""
@@ -83,4 +81,3 @@ def fetch_corporate_events_and_filings(symbol="", max_age_mins=120):
             continue
 
     return articles, raw_count
-  
