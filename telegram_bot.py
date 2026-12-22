@@ -22,17 +22,9 @@ TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
-# Mandatory Gate 1: Drawdown Range (-60% to -90% from All-Time High to Post-High Low)
-MIN_FALL_PCT = 60.0
-MAX_FALL_PCT = 90.0
-
-# Mandatory Gate 2: Strict Today Gain Range (+1.0% to +4.0%)
+# Mandatory Gate 1: Strict Today Gain Range (+1.0% to +10.0% across ALL NSE stocks)
 MIN_GAIN_PCT = 1.0
 MAX_GAIN_PCT = 10.0
-
-# Mandatory Gate 3: Current Price must be 0% to 10% above Post-High Low
-MIN_RECOVERY_PCT = 0.0
-MAX_RECOVERY_PCT = 10.0
 
 # 1-minute cron-safe budget (48s safety buffer per cron tick so every 1-min hit checks cleanly & sends 1-by-1)
 MAX_CRON_SECONDS = 48
@@ -444,6 +436,8 @@ def _evaluate_step1_from_daily_df(daily_df, current_price):
 
         prev_close = float(valid["Close"].iloc[-2])
         pct_today = round(((current_price - prev_close) / prev_close) * 100, 2) if prev_close > 0 else 0.0
+
+        # Check ALL NSE stocks gaining +1.0% to +10.0% today (no ATH or low restrictions)
         if not (MIN_GAIN_PCT <= pct_today <= MAX_GAIN_PCT):
             return False, 0.0, pct_today, "", valid
 
@@ -486,21 +480,14 @@ def _evaluate_step1_from_daily_df(daily_df, current_price):
             round((drop_rs / peak_high) * 100, 2) if peak_high > 0 else 0.0
         )
 
-        if not (MIN_FALL_PCT <= peak_to_low_fall_pct <= MAX_FALL_PCT):
-            return False, peak_to_low_fall_pct, pct_today, "", valid
-
         recovery_from_low_pct = (
             round(((current_price - post_peak_low) / post_peak_low) * 100, 1)
             if post_peak_low > 0
             else 0.0
         )
 
-        # Mandatory Gate 3: reject stocks more than 10% above the post-high low.
-        if not (MIN_RECOVERY_PCT <= recovery_from_low_pct <= MAX_RECOVERY_PCT):
-            return False, peak_to_low_fall_pct, pct_today, "", valid
-
         line1 = (
-            f"  ✅ <b>Step 1 Pass (Peak → Post-High Low):</b> ₹{peak_high:,.2f} → ₹{post_peak_low:,.2f} ({low_date}) "
+            f"  ✅ <b>Step 1 Pass (Today Gain +{pct_today}%):</b> Peak ₹{peak_high:,.2f} → Post-High Low ₹{post_peak_low:,.2f} ({low_date}) "
             f"[<b>-{peak_to_low_fall_pct}%</b> | -₹{drop_rs:,.2f}]"
         )
         line2 = (
@@ -509,7 +496,8 @@ def _evaluate_step1_from_daily_df(daily_df, current_price):
         line3 = (
             f"  📍 <b>Live Price vs Post-High Low:</b> ₹{current_price:,.2f} ({recovery_from_low_pct:+.1f}% from that low)"
         )
-        summary = "\n".join([line1, line2, line3])
+        summary = "
+".join([line1, line2, line3])
         return True, peak_to_low_fall_pct, pct_today, summary, valid
     except Exception:
         return False, 0.0, 0.0, "", daily_df
@@ -662,7 +650,9 @@ def _check_step2_good_news_today_or_yesterday(sym, prefetched_channel_items=None
     if not matched_headlines:
         return False, "", []
 
-    joined_news = "\n    ".join(matched_headlines) + f'\n    🔗 <a href="{nse_url}">NSE Live Quote</a>'
+    joined_news = "
+    ".join(matched_headlines) + f'
+    🔗 <a href="{nse_url}">NSE Live Quote</a>'
     return True, joined_news, matched_channels
 
 
@@ -690,25 +680,6 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
     live_price, live_prev_close, live_pct, feed_source = _get_24x7_live_quote(
         sym, tkr=tkr, daily_df=valid_daily
     )
-
-    # Recheck Gate 3 against the resolved live price, not only the daily close.
-    if live_price > 0:
-        peak_idx = valid_daily["High"].idxmax()
-        peak_high = float(valid_daily.loc[peak_idx, "High"])
-        if live_price > peak_high:
-            post_peak = valid_daily.iloc[-1:]
-        else:
-            post_peak = valid_daily.loc[peak_idx:]
-        if post_peak.empty:
-            return None
-        post_peak_low = float(post_peak["Low"].min())
-        if post_peak_low <= 0:
-            return None
-        if live_price < post_peak_low:
-            post_peak_low = live_price
-        recovery_from_low_pct = ((live_price - post_peak_low) / post_peak_low) * 100
-        if not (MIN_RECOVERY_PCT <= recovery_from_low_pct <= MAX_RECOVERY_PCT):
-            return None
 
     intraday = tkr.history(period="2d", interval="1m", prepost=True)
     intraday = intraday.dropna(subset=["Close"]) if not intraday.empty else intraday
@@ -903,8 +874,9 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
 
     live_ind = "🟢" if pct_today >= 0 else "🔴"
 
-    block = "\n".join([
-        f"🔻 <b>[-{fall_pct}% Low]</b> | {live_ind} <b>Live Price: ₹{price:,.2f}</b> ({pct_today:+.2f}% today) [{feed_source}]",
+    block = "
+".join([
+        f"🚀 <b>[{pct_today:+.2f}% Today]</b> | {live_ind} <b>Live Price: ₹{price:,.2f}</b> [{feed_source}]",
         listing_summary,
         f"• <b>{sym}</b> ({pct_today:+.2f}% today) | Live: ₹{price:,.2f}",
         f"  ✅ <b>Step 2 Pass ({len(matched_channels)} Good News Channel(s) - Today &amp; Yesterday Only):</b>",
@@ -1005,12 +977,13 @@ def run_price_gain_scanner():
                     )
                     if passed_step1:
                         step1_candidates.append(
-                            (sym, valid_daily, listing_summary, fall_pct)
+                            (sym, valid_daily, listing_summary, fall_pct, pct_today)
                         )
                 except Exception:
                     continue
 
-    step1_candidates.sort(key=lambda x: x[3], reverse=True)
+    # Sort by highest daily gain % first
+    step1_candidates.sort(key=lambda x: x[4], reverse=True)
 
     triggered = []
 
@@ -1025,7 +998,7 @@ def run_price_gain_scanner():
                     fall_pct,
                     prefetched_channel_items,
                 ): sym
-                for sym, valid_daily, listing_summary, fall_pct in step1_candidates
+                for sym, valid_daily, listing_summary, fall_pct, _ in step1_candidates
             }
 
             for future in as_completed(future_to_sym):
@@ -1059,7 +1032,9 @@ def run_price_gain_scanner():
                         _sync_alerted_to_telegram(alerted_list, pinned_id=pinned_id)
 
                         single_msg = (
-                            f"📉 <b>Alert #{len(alerted_list)} Today ({len(active_channels)} News Channels)</b> | {nifty_banner}\n\n"
+                            f"📈 <b>Alert #{len(alerted_list)} Today ({len(active_channels)} News Channels)</b> | {nifty_banner}
+
+"
                             f"{res['block']}"
                         )
                         send_telegram_alert(single_msg)
@@ -1079,7 +1054,7 @@ def run_price_gain_scanner():
                     continue
 
     triggered.sort(
-        key=lambda x: float(x["peak_to_low_fall"].strip("-%")), reverse=True
+        key=lambda x: float(x["pct_today"].strip("+%")), reverse=True
     )
 
     elapsed_sec = round(time.time() - scan_start, 1)
@@ -1092,7 +1067,7 @@ def run_price_gain_scanner():
         "news_channels_active": len(active_channels),
         "symbols_scanned": scanned_count,
         "stocks_with_valid_data": stocks_with_data,
-        "step1_gain_and_fall_matches": len(step1_candidates),
+        "step1_gain_matches": len(step1_candidates),
         "new_alerts_sent": triggered,
         "total_alerted_today": len(alerted_list),
     }
