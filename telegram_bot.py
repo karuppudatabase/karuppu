@@ -27,8 +27,8 @@ MIN_FALL_PCT = 60.0
 MAX_FALL_PCT = 90.0
 
 # Mandatory Gate 2: Strict Today Gain Range (+1.0% to +4.0%)
-MIN_GAIN_PCT = 1.0
-MAX_GAIN_PCT = 4.0
+MIN_GAIN_PCT = 3.0
+MAX_GAIN_PCT = 10.0
 
 # Mandatory Gate 3: Current Price must be 0% to 10% above Post-High Low
 MIN_RECOVERY_PCT = 0.0
