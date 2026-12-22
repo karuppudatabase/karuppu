@@ -27,8 +27,8 @@ MIN_FALL_PCT = 60.0
 MAX_FALL_PCT = 90.0
 
 # Mandatory Gate 2: Strict Today Gain Range (+1.0% to +4.5% from your file)
-MIN_GAIN_PCT = 1.0
-MAX_GAIN_PCT = 4.5
+MIN_GAIN_PCT = 3.0
+MAX_GAIN_PCT = 4.0
 
 # 1-minute cron-safe budget (48s safety buffer per cron tick so every 1-min hit checks cleanly & sends 1-by-1)
 MAX_CRON_SECONDS = 48
