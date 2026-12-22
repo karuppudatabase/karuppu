@@ -496,8 +496,7 @@ def _evaluate_step1_from_daily_df(daily_df, current_price):
         line3 = (
             f"  📍 <b>Live Price vs Post-High Low:</b> ₹{current_price:,.2f} ({recovery_from_low_pct:+.1f}% from that low)"
         )
-        summary = "
-".join([line1, line2, line3])
+        summary = "\n".join([line1, line2, line3])
         return True, peak_to_low_fall_pct, pct_today, summary, valid
     except Exception:
         return False, 0.0, 0.0, "", daily_df
@@ -650,9 +649,7 @@ def _check_step2_good_news_today_or_yesterday(sym, prefetched_channel_items=None
     if not matched_headlines:
         return False, "", []
 
-    joined_news = "
-    ".join(matched_headlines) + f'
-    🔗 <a href="{nse_url}">NSE Live Quote</a>'
+    joined_news = "\n    ".join(matched_headlines) + f'\n    🔗 <a href="{nse_url}">NSE Live Quote</a>'
     return True, joined_news, matched_channels
 
 
@@ -874,8 +871,7 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
 
     live_ind = "🟢" if pct_today >= 0 else "🔴"
 
-    block = "
-".join([
+    block = "\n".join([
         f"🚀 <b>[{pct_today:+.2f}% Today]</b> | {live_ind} <b>Live Price: ₹{price:,.2f}</b> [{feed_source}]",
         listing_summary,
         f"• <b>{sym}</b> ({pct_today:+.2f}% today) | Live: ₹{price:,.2f}",
@@ -1032,9 +1028,7 @@ def run_price_gain_scanner():
                         _sync_alerted_to_telegram(alerted_list, pinned_id=pinned_id)
 
                         single_msg = (
-                            f"📈 <b>Alert #{len(alerted_list)} Today ({len(active_channels)} News Channels)</b> | {nifty_banner}
-
-"
+                            f"📈 <b>Alert #{len(alerted_list)} Today ({len(active_channels)} News Channels)</b> | {nifty_banner}\n\n"
                             f"{res['block']}"
                         )
                         send_telegram_alert(single_msg)
