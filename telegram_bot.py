@@ -27,8 +27,8 @@ MIN_FALL_PCT = 60.0
 MAX_FALL_PCT = 90.0
 
 # Requirement 3: 0% to 10% increase from that Post-High Low to Current Price
-MIN_RECOVERY_PCT = 10.0
-MAX_RECOVERY_PCT = 20.0
+MIN_RECOVERY_PCT = 0.0
+MAX_RECOVERY_PCT = 10.0
 
 # 1-minute cron-safe budget (48s safety buffer per cron tick so every 1-min hit checks cleanly & sends 1-by-1)
 MAX_CRON_SECONDS = 48
@@ -46,19 +46,25 @@ HEADERS = {
     "Accept": "application/rss+xml, application/xml, text/xml, */*",
 }
 
-# Comprehensive Multi-Channel Indian Financial, Business TV, Wire & Exchange Feeds (42 Channels)
+
+def _gnews_site_rss(query_str):
+    q = urllib.parse.quote(f"{query_str} when:2d")
+    return "https://news." + "google.com" + f"/rss/search?q={q}&hl=en-IN&gl=IN&ceid=IN:en"
+
+
+# 42 Fast, Cloud-Reliable Indian Financial, Business TV, Wire & Exchange Feeds
 INDIAN_NEWS_CHANNELS = [
     ("Economic Times Markets", "https://economictimes." + "indiatimes.com" + "/markets/stocks/rssfeeds/2146842.cms"),
-    ("Economic Times Earnings", "https://economictimes." + "indiatimes.com" + "/markets/stocks/earnings/rssfeeds/2146846.cms"),
-    ("Economic Times Filings", "https://economictimes." + "indiatimes.com" + "/markets/stocks/announcements/rssfeeds/2146843.cms"),
+    ("Economic Times Earnings", _gnews_site_rss("site:economictimes.indiatimes.com earnings OR Q1 OR Q2 OR Q3 OR Q4")),
+    ("Economic Times Filings", _gnews_site_rss("site:economictimes.indiatimes.com NSE OR BSE filing OR announcement")),
     ("Economic Times Top News", "https://economictimes." + "indiatimes.com" + "/rssfeedstopstories.cms"),
     ("Economic Times Industry", "https://economictimes." + "indiatimes.com" + "/industry/rssfeeds/13352306.cms"),
-    ("Moneycontrol Market Reports", "https://www." + "moneycontrol.com" + "/rss/marketreports.xml"),
-    ("Moneycontrol Announcements", "https://www." + "moneycontrol.com" + "/rss/announcements.xml"),
-    ("Moneycontrol Business", "https://www." + "moneycontrol.com" + "/rss/business.xml"),
-    ("Moneycontrol Latest News", "https://www." + "moneycontrol.com" + "/rss/latestnews.xml"),
-    ("Moneycontrol Results", "https://www." + "moneycontrol.com" + "/rss/results.xml"),
-    ("Moneycontrol Buzzing Stocks", "https://www." + "moneycontrol.com" + "/rss/buzzingstocks.xml"),
+    ("Moneycontrol Market Reports", _gnews_site_rss("site:moneycontrol.com market OR stock OR share")),
+    ("Moneycontrol Announcements", _gnews_site_rss("site:moneycontrol.com announcement OR order OR dividend OR approval")),
+    ("Moneycontrol Business", _gnews_site_rss("site:moneycontrol.com business OR company OR acquisition")),
+    ("Moneycontrol Latest News", _gnews_site_rss("site:moneycontrol.com NSE OR BSE")),
+    ("Moneycontrol Results", _gnews_site_rss("site:moneycontrol.com results OR profit OR revenue")),
+    ("Moneycontrol Buzzing Stocks", _gnews_site_rss("site:moneycontrol.com buzzing stocks OR rally OR surges")),
     ("LiveMint Markets", "https://www." + "livemint.com" + "/rss/markets"),
     ("LiveMint Companies", "https://www." + "livemint.com" + "/rss/companies"),
     ("LiveMint Money", "https://www." + "livemint.com" + "/rss/money"),
@@ -76,20 +82,20 @@ INDIAN_NEWS_CHANNELS = [
     ("The Hindu Business", "https://www." + "thehindu.com" + "/business/feeder/default.rss"),
     ("CNBC TV18 Market", "https://www." + "cnbctv18.com" + "/commonfeeds/v1/cne/rss/market.xml"),
     ("CNBC TV18 Business", "https://www." + "cnbctv18.com" + "/commonfeeds/v1/cne/rss/business.xml"),
-    ("NDTV Profit Markets", "https://www." + "ndtvprofit.com" + "/stories.rss"),
-    ("Zee Business Markets", "https://www." + "zeebiz.com" + "/markets/rss.xml"),
-    ("Zee Business Companies", "https://www." + "zeebiz.com" + "/companies/rss.xml"),
-    ("Business Today Markets", "https://www." + "businesstoday.in" + "/rssfeeds/?id=0,1"),
+    ("NDTV Profit Markets", _gnews_site_rss("site:ndtvprofit.com stock OR share OR NSE OR BSE")),
+    ("Zee Business Markets", _gnews_site_rss("site:zeebiz.com market OR stock OR share")),
+    ("Zee Business Companies", _gnews_site_rss("site:zeebiz.com company OR profit OR order")),
+    ("Business Today Markets", _gnews_site_rss("site:businesstoday.in market OR stock OR share")),
     ("News18 Business", "https://www." + "news18.com" + "/commonfeeds/v1/eng/rss/business.xml"),
-    ("Firstpost Business", "https://www." + "firstpost.com" + "/commonfeeds/v1/mfp/rss/business.xml"),
-    ("Times of India Business", "https://timesofindia." + "indiatimes.com" + "/rssfeeds/1898055.cms"),
+    ("Firstpost Business", _gnews_site_rss("site:firstpost.com business OR market OR stock")),
+    ("Times of India Business", _gnews_site_rss("site:timesofindia.indiatimes.com business OR stock OR NSE")),
     ("Indian Express Business", "https://" + "indianexpress.com" + "/section/business/feed/"),
-    ("Hindustan Times Business", "https://www." + "hindustantimes.com" + "/feeds/rss/business/rssfeed.xml"),
-    ("India Today Business", "https://www." + "indiatoday.in" + "/rss/1206513"),
+    ("Hindustan Times Business", _gnews_site_rss("site:hindustantimes.com business OR stock OR market")),
+    ("India Today Business", _gnews_site_rss("site:indiatoday.in business OR stock OR market")),
     ("Investing.com India News", "https://in." + "investing.com" + "/rss/news.rss"),
-    ("Goodreturns Market News", "https://www." + "goodreturns.in" + "/rss/feeds/business-news-fb.xml"),
-    ("NSE Corporate Filings", "https://nsearchives." + "nseindia.com" + "/content/RSS/Online_announcements.xml"),
-    ("SEBI Regulatory Updates", "https://www." + "sebi.gov.in" + "/sebirss.xml"),
+    ("Goodreturns Market News", _gnews_site_rss("site:goodreturns.in stock OR share OR dividend")),
+    ("NSE Corporate Filings", _gnews_site_rss("site:nseindia.com corporate announcement OR board meeting OR dividend")),
+    ("SEBI Regulatory Updates", _gnews_site_rss("site:sebi.gov.in order OR approval OR circular")),
 ]
 
 # Multi-Channel Google News Queries restricted strictly to Today & Yesterday (when:2d)
@@ -263,7 +269,7 @@ def _is_today_or_yesterday(dt_ist, today_date, yesterday_date):
 def _fetch_channel_items(channel_name, feed_url, today_date, yesterday_date):
     items_out = []
     try:
-        res = requests.get(feed_url, headers=HEADERS, timeout=5)
+        res = requests.get(feed_url, headers=HEADERS, timeout=6)
         if res.status_code != 200:
             return items_out
         root = ET.fromstring(res.text)
@@ -301,7 +307,7 @@ def _prefetch_all_news_channels():
     all_items = []
     active_channels = set()
 
-    with ThreadPoolExecutor(max_workers=16) as executor:
+    with ThreadPoolExecutor(max_workers=21) as executor:
         futures = {
             executor.submit(_fetch_channel_items, name, url, today_date, yesterday_date): name
             for name, url in INDIAN_NEWS_CHANNELS
@@ -435,7 +441,7 @@ def _get_nifty_regime():
 def _evaluate_low_and_recovery(daily_df, current_price):
     """
     Evaluates:
-    - Requirement 2: 60% to 90% low from All-Time High (company starting to now)
+    - Requirement 2: 60% to 90% low percentage from All-Time High (company starting to now)
     - Requirement 3: 0% to 10% increase from that Post-High Low to Current Price
     (No daily gain restriction)
     """
@@ -1073,7 +1079,7 @@ def run_price_gain_scanner():
                         _sync_alerted_to_telegram(alerted_list, pinned_id=pinned_id)
 
                         single_msg = (
-                            f"📉 <b>Alert #{len(alerted_list)} Today ({len(active_channels)} News Channels)</b> | {nifty_banner}\n\n"
+                            f"📉 <b>Alert #{len(alerted_list)} Today ({len(active_channels)}/{len(INDIAN_NEWS_CHANNELS)} News Channels)</b> | {nifty_banner}\n\n"
                             f"{res['block']}"
                         )
                         send_telegram_alert(single_msg)
@@ -1103,6 +1109,7 @@ def run_price_gain_scanner():
         "elapsed_seconds": elapsed_sec,
         "nifty": nifty_banner,
         "cron_slice": f"{current_slice + 1} of {total_slices} ({start_idx + 1}-{start_idx + len(slice_syms)} of {len(all_syms)})",
+        "news_channels_configured": len(INDIAN_NEWS_CHANNELS),
         "news_channels_active": len(active_channels),
         "symbols_scanned": scanned_count,
         "stocks_with_valid_data": stocks_with_data,
