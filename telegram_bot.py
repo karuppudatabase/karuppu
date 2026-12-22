@@ -22,11 +22,15 @@ TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
-# Mandatory Gate 1: Drawdown Range (-60% to -90% from All-Time High to Post-High Low)
-MIN_FALL_PCT = 60.0
-MAX_FALL_PCT = 90.0
+# Mandatory Gate 1A: All-Time High to Current Price Drawdown (-60% to -90%)
+MIN_HIGH_TO_CURR_FALL_PCT = 60.0
+MAX_HIGH_TO_CURR_FALL_PCT = 90.0
 
-# Mandatory Gate 2: Strict Today Gain Range (+1.0% to +4.5% from your file)
+# Mandatory Gate 1B: Post-High Low to Current Price Bounce (0% to +10%)
+MIN_LOW_TO_CURR_GAIN_PCT = 0.0
+MAX_LOW_TO_CURR_GAIN_PCT = 10.0
+
+# Mandatory Gate 2: Strict Today Gain Range (+1.0% to +4.0%)
 MIN_GAIN_PCT = 1.0
 MAX_GAIN_PCT = 4.0
 
@@ -193,6 +197,7 @@ def _get_24x7_live_quote(sym, tkr=None, daily_df=None):
     except Exception:
         pass
 
+
     # 2. Intraday 1m with prepost=True if price still missing
     if price <= 0:
         try:
@@ -207,7 +212,7 @@ def _get_24x7_live_quote(sym, tkr=None, daily_df=None):
     # 3. Google Finance 24/7 fallback
     if price <= 0:
         try:
-            g_url = f"https://www.google.com/finance/quote/{urllib.parse.quote(sym)}:NSE"
+            g_url = f"https://google.com{urllib.parse.quote(sym)}:NSE"
             resp = requests.get(g_url, headers=HEADERS, timeout=4)
             if resp.status_code == 200:
                 m_p = re.search(r'data-last-price="([0-9.,]+)"', resp.text)
@@ -431,17 +436,23 @@ def _get_nifty_regime():
 
 
 def _evaluate_step1_from_daily_df(daily_df, current_price):
+    """
+    Checks your drawn pattern:
+    1. Today's gain between MIN_GAIN_PCT (+1.0%) and MAX_GAIN_PCT (+4.0%).
+    2. Condition 1 (High -> Current): Current trading price is 60% to 90% below the All-Time High.
+    3. Condition 2 (Low -> Current): Post-High Low to Current trading price bounce is strictly 0% to +10%.
+    """
     try:
         valid = daily_df[
             (daily_df["High"] > 0) & (daily_df["Low"] > 0) & (daily_df["Close"] > 0)
         ]
         if len(valid) < 2:
-            return False, 0.0, 0.0, "", valid
+            return False, 0.0, 0.0, 0.0, "", valid
 
         prev_close = float(valid["Close"].iloc[-2])
         pct_today = round(((current_price - prev_close) / prev_close) * 100, 2) if prev_close > 0 else 0.0
         if not (MIN_GAIN_PCT <= pct_today <= MAX_GAIN_PCT):
-            return False, 0.0, pct_today, "", valid
+            return False, 0.0, 0.0, pct_today, "", valid
 
         first_row = valid.iloc[0]
         list_date = valid.index[0].strftime("%d %b %Y")
@@ -456,12 +467,40 @@ def _evaluate_step1_from_daily_df(daily_df, current_price):
         peak_high = round(float(valid.loc[peak_idx, "High"]), 2)
         peak_date = peak_idx.strftime("%d %b %Y")
 
-        if current_price > peak_high:
-            peak_high = round(float(current_price), 2)
-            peak_date = datetime.now(IST).strftime("%d %b %Y")
-            post_peak = valid.iloc[-1:]
-        else:
-            post_peak = valid.loc[peak_idx:]
+        if current_price >= peak_high:
+            return False, 0.0, 0.0, pct_today, "", valid
+
+        # Condition 1: All-Time High to Current Trading Price (-60% to -90%)
+        high_to_curr_drop_rs = round(peak_high - current_price, 2)
+        high_to_curr_fall_pct = (
+            round((high_to_curr_drop_rs / peak_high) * 100, 2)
+            if peak_high > 0
+            else 0.0
+        )
+
+        if not (MIN_HIGH_TO_CURR_FALL_PCT <= high_to_curr_fall_pct <= MAX_HIGH_TO_CURR_FALL_PCT):
+            return False, high_to_curr_fall_pct, 0.0, pct_today, "", valid
+
+        # Find lowest low reached AFTER the All-Time High
+        post_peak = valid.loc[peak_idx:]
+        low_idx = post_peak["Low"].idxmin()
+        post_peak_low = round(float(post_peak.loc[low_idx, "Low"]), 2)
+        low_date = low_idx.strftime("%d %b %Y")
+
+                if 0 < current_price < post_peak_low:
+            post_peak_low = round(float(current_price), 2)
+            low_date = datetime.now(IST).strftime("%d %b %Y")
+
+        # Condition 2: Post-High Low to Current Trading Price (0% to +10% max)
+        low_to_curr_gain_rs = round(current_price - post_peak_low, 2)
+        low_to_curr_gain_pct = (
+            round((low_to_curr_gain_rs / post_peak_low) * 100, 2)
+            if post_peak_low > 0
+            else 0.0
+        )
+
+        if not (MIN_LOW_TO_CURR_GAIN_PCT <= low_to_curr_gain_pct <= MAX_LOW_TO_CURR_GAIN_PCT):
+            return False, high_to_curr_fall_pct, low_to_curr_gain_pct, pct_today, "", valid
 
         rise_from_list_pct = (
             round(((peak_high - init_price) / init_price) * 100, 1)
@@ -469,42 +508,21 @@ def _evaluate_step1_from_daily_df(daily_df, current_price):
             else 0.0
         )
 
-        low_idx = post_peak["Low"].idxmin()
-        post_peak_low = round(float(post_peak.loc[low_idx, "Low"]), 2)
-        low_date = low_idx.strftime("%d %b %Y")
-
-        if 0 < current_price < post_peak_low:
-            post_peak_low = round(float(current_price), 2)
-            low_date = datetime.now(IST).strftime("%d %b %Y")
-
-        drop_rs = round(peak_high - post_peak_low, 2)
-        peak_to_low_fall_pct = (
-            round((drop_rs / peak_high) * 100, 2) if peak_high > 0 else 0.0
-        )
-
-        if not (MIN_FALL_PCT <= peak_to_low_fall_pct <= MAX_FALL_PCT):
-            return False, peak_to_low_fall_pct, pct_today, "", valid
-
-        recovery_from_low_pct = (
-            round(((current_price - post_peak_low) / post_peak_low) * 100, 1)
-            if post_peak_low > 0
-            else 0.0
-        )
-
         line1 = (
-            f"  ✅ <b>Step 1 Pass (Peak → Post-High Low):</b> ₹{peak_high:,.2f} → ₹{post_peak_low:,.2f} ({low_date}) "
-            f"[<b>-{peak_to_low_fall_pct}%</b> | -₹{drop_rs:,.2f}]"
+            f"  ✅ <b>Cond 1 (High → Current):</b> ₹{peak_high:,.2f} ({peak_date}) → ₹{current_price:,.2f} "
+            f"[<b>-{high_to_curr_fall_pct}%</b> | -₹{high_to_curr_drop_rs:,.2f}]"
         )
         line2 = (
-            f"  🏛️ <b>Listing → Peak:</b> ₹{init_price:,.2f} ({list_date}) → ₹{peak_high:,.2f} ({peak_date}) [+{rise_from_list_pct}%]"
+            f"  ✅ <b>Cond 2 (Post-High Low → Current):</b> ₹{post_peak_low:,.2f} ({low_date}) → ₹{current_price:,.2f} "
+            f"[<b>+{low_to_curr_gain_pct}%</b> | +₹{low_to_curr_gain_rs:,.2f}]"
         )
         line3 = (
-            f"  📍 <b>Live Price vs Post-High Low:</b> ₹{current_price:,.2f} ({recovery_from_low_pct:+.1f}% from that low)"
+            f"  🏛️ <b>IPO/Open → Peak High:</b> ₹{init_price:,.2f} ({list_date}) → ₹{peak_high:,.2f} [+{rise_from_list_pct}%]"
         )
         summary = "\n".join([line1, line2, line3])
-        return True, peak_to_low_fall_pct, pct_today, summary, valid
+        return True, high_to_curr_fall_pct, low_to_curr_gain_pct, pct_today, summary, valid
     except Exception:
-        return False, 0.0, 0.0, "", daily_df
+        return False, 0.0, 0.0, 0.0, "", daily_df
 
 
 def _check_step2_good_news_today_or_yesterday(sym, prefetched_channel_items=None):
@@ -668,7 +686,7 @@ def _calc_wilder_rsi(closes, period=14):
     return round(float((100 - (100 / (1 + rs))).iloc[-1]), 1)
 
 
-def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_channel_items):
+def _process_candidate(sym, valid_daily, prefetched_channel_items):
     has_news, news_str, matched_channels = _check_step2_good_news_today_or_yesterday(
         sym, prefetched_channel_items=prefetched_channel_items
     )
@@ -693,6 +711,13 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
     day_low = round(float(latest_daily["Low"]), 2)
     prev_close = live_prev_close if live_prev_close > 0 else float(prev_daily["Close"])
 
+    # Re-verify Step 1A & 1B with the exact 24/7 live price
+    passed_step1, fall_pct, low_bounce_pct, pct_today, listing_summary, _ = (
+        _evaluate_step1_from_daily_df(valid_daily, price)
+    )
+    if not passed_step1:
+        return None
+
     states = []
 
     if not intraday.empty:
@@ -703,7 +728,7 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
 
         dates = sorted(list(set(intraday.index.date)))
         latest_day = intraday[intraday.index.date == dates[-1]]
-        if len(dates) >= 2 and live_prev_close <= 0:
+                if len(dates) >= 2 and live_prev_close <= 0:
             prev_intraday = intraday[intraday.index.date == dates[-2]]
             if not prev_intraday.empty:
                 prev_close = float(prev_intraday["Close"].iloc[-1])
@@ -877,7 +902,7 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
     live_ind = "🟢" if pct_today >= 0 else "🔴"
 
     block = "\n".join([
-        f"🔻 <b>[-{fall_pct}% Low]</b> | {live_ind} <b>Live Price: ₹{price:,.2f}</b> ({pct_today:+.2f}% today) [{feed_source}]",
+        f"🔻 <b>[-{fall_pct}% from High | +{low_bounce_pct}% from Low]</b> | {live_ind} <b>Live Price: ₹{price:,.2f}</b> ({pct_today:+.2f}% today) [{feed_source}]",
         listing_summary,
         f"• <b>{sym}</b> ({pct_today:+.2f}% today) | Live: ₹{price:,.2f}",
         f"  ✅ <b>Step 2 Pass ({len(matched_channels)} Good News Channel(s) - Today &amp; Yesterday Only):</b>",
@@ -891,6 +916,7 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
     return {
         "symbol": sym,
         "fall_pct": fall_pct,
+        "low_bounce_pct": low_bounce_pct,
         "pct_today": pct_today,
         "live_price": price,
         "feed_source": feed_source,
@@ -964,7 +990,7 @@ def run_price_gain_scanner():
                     if sub is None or sub.empty or "Close" not in sub:
                         continue
 
-                    sub = sub.dropna(subset=["Close"])
+                                        sub = sub.dropna(subset=["Close"])
                     if sub.empty:
                         continue
 
@@ -973,17 +999,17 @@ def run_price_gain_scanner():
                     if current_price <= 0:
                         continue
 
-                    passed_step1, fall_pct, pct_today, listing_summary, valid_daily = (
+                    passed_step1, fall_pct, low_bounce_pct, pct_today, _, valid_daily = (
                         _evaluate_step1_from_daily_df(sub, current_price)
                     )
                     if passed_step1:
                         step1_candidates.append(
-                            (sym, valid_daily, listing_summary, fall_pct)
+                            (sym, valid_daily, fall_pct, low_bounce_pct)
                         )
                 except Exception:
                     continue
 
-    step1_candidates.sort(key=lambda x: x[3], reverse=True)
+    step1_candidates.sort(key=lambda x: (x[2], -x[3]), reverse=True)
 
     triggered = []
 
@@ -994,11 +1020,9 @@ def run_price_gain_scanner():
                     _process_candidate,
                     sym,
                     valid_daily,
-                    listing_summary,
-                    fall_pct,
                     prefetched_channel_items,
                 ): sym
-                for sym, valid_daily, listing_summary, fall_pct in step1_candidates
+                for sym, valid_daily, _, _ in step1_candidates
             }
 
             for future in as_completed(future_to_sym):
@@ -1042,7 +1066,8 @@ def run_price_gain_scanner():
                             {
                                 "symbol": sym,
                                 "pct_today": f"+{res['pct_today']}%",
-                                "peak_to_low_fall": f"-{res['fall_pct']}%",
+                                "high_to_curr_fall": f"-{res['fall_pct']}%",
+                                "low_to_curr_gain": f"+{res['low_bounce_pct']}%",
                                 "live_price": res["live_price"],
                                 "feed_source": res["feed_source"],
                                 "channels": res["channels"],
@@ -1052,7 +1077,7 @@ def run_price_gain_scanner():
                     continue
 
     triggered.sort(
-        key=lambda x: float(x["peak_to_low_fall"].strip("-%")), reverse=True
+        key=lambda x: float(x["high_to_curr_fall"].strip("-%")), reverse=True
     )
 
     elapsed_sec = round(time.time() - scan_start, 1)
@@ -1085,3 +1110,6 @@ def get_live_quote_24x7(symbol):
         "source": source,
         "timestamp_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
     }
+
+
+
