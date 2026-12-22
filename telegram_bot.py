@@ -26,8 +26,8 @@ IST = timezone(timedelta(hours=5, minutes=30))
 MIN_FALL_PCT = 60.0
 MAX_FALL_PCT = 90.0
 
-# Mandatory Gate 2: Strict Today Gain Range (+4.5% to +10.5%)
-MIN_GAIN_PCT = 1
+# Mandatory Gate 2: Strict Today Gain Range (+1.0% to +4.5% from your file)
+MIN_GAIN_PCT = 1.0
 MAX_GAIN_PCT = 4.5
 
 # 1-minute cron-safe budget (48s safety buffer per cron tick so every 1-min hit checks cleanly & sends 1-by-1)
@@ -162,6 +162,82 @@ def _extract_ticker_df(bulk_df, ticker, chunk_len):
     except Exception:
         pass
     return None
+
+
+def _get_24x7_live_quote(sym, tkr=None, daily_df=None):
+    """
+    24/7 Live Price Resolver:
+    1. Tries Yahoo fast_info (captures live market, pre-open, post-market, and latest LTP 24/7).
+    2. Falls back to Yahoo 1m intraday with prepost=True.
+    3. Falls back to Google Finance live quote page scraping.
+    4. Falls back to latest valid daily Close.
+    """
+    ticker_str = f"{sym}.NS"
+    if tkr is None:
+        tkr = yf.Ticker(ticker_str)
+
+    price = 0.0
+    prev_close = 0.0
+    source_tag = "Daily Close"
+
+    # 1. Yahoo fast_info (24/7 last_price & previous_close)
+    try:
+        fi = tkr.fast_info
+        lp = float(getattr(fi, "last_price", 0) or 0)
+        pc = float(getattr(fi, "previous_close", 0) or getattr(fi, "regular_market_previous_close", 0) or 0)
+        if lp > 0:
+            price = round(lp, 2)
+            source_tag = "24/7 Live Feed"
+        if pc > 0:
+            prev_close = round(pc, 2)
+    except Exception:
+        pass
+
+    # 2. Intraday 1m with prepost=True if price still missing
+    if price <= 0:
+        try:
+            intra = tkr.history(period="2d", interval="1m", prepost=True)
+            intra = intra.dropna(subset=["Close"]) if not intra.empty else intra
+            if not intra.empty:
+                price = round(float(intra["Close"].iloc[-1]), 2)
+                source_tag = "Intraday 1m"
+        except Exception:
+            pass
+
+    # 3. Google Finance 24/7 fallback
+    if price <= 0:
+        try:
+            g_url = f"https://www.google.com/finance/quote/{urllib.parse.quote(sym)}:NSE"
+            resp = requests.get(g_url, headers=HEADERS, timeout=4)
+            if resp.status_code == 200:
+                m_p = re.search(r'data-last-price="([0-9.,]+)"', resp.text)
+                m_c = re.search(r"Previous close.*?([0-9.,]+)", resp.text, re.DOTALL)
+                if m_p:
+                    price = round(float(m_p.group(1).replace(",", "")), 2)
+                    source_tag = "Google Finance 24/7"
+                if prev_close <= 0 and m_c:
+                    prev_close = round(float(m_c.group(1).replace(",", "")), 2)
+        except Exception:
+            pass
+
+    # 4. Daily dataframe fallback
+    if daily_df is not None and not daily_df.empty:
+        valid = daily_df[daily_df["Close"] > 0]
+        if not valid.empty:
+            if price <= 0:
+                price = round(float(valid["Close"].iloc[-1]), 2)
+                source_tag = "Latest Close"
+            if prev_close <= 0:
+                if len(valid) >= 2:
+                    prev_close = round(float(valid["Close"].iloc[-2]), 2)
+                else:
+                    prev_close = round(float(valid["Open"].iloc[-1]), 2)
+
+    if prev_close <= 0:
+        prev_close = price
+
+    pct_change = round(((price - prev_close) / prev_close) * 100, 2) if prev_close > 0 else 0.0
+    return price, prev_close, pct_change, source_tag
 
 
 def _is_good_news(title: str) -> bool:
@@ -340,11 +416,9 @@ def send_telegram_alert(message):
 
 def _get_nifty_regime():
     try:
-        nifty = yf.Ticker("^NSEI").history(period="2d", interval="1d")
-        if len(nifty) >= 2:
-            prev_c = float(nifty["Close"].iloc[-2])
-            curr_c = float(nifty["Close"].iloc[-1])
-            pct = round(((curr_c - prev_c) / prev_c) * 100, 2) if prev_c else 0.0
+        nifty_tkr = yf.Ticker("^NSEI")
+        curr_c, prev_c, pct, _ = _get_24x7_live_quote("^NSEI", tkr=nifty_tkr)
+        if curr_c > 0:
             tag = (
                 f"🟢 Nifty 50: {curr_c:,.1f} ({pct:+.2f}%)"
                 if pct >= 0
@@ -604,15 +678,20 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
     ticker = f"{sym}.NS"
     tkr = yf.Ticker(ticker)
 
-    intraday = tkr.history(period="2d", interval="1m")
+    # Fetch 24/7 live quote (live market, pre-market, post-market, or off-hours LTP)
+    live_price, live_prev_close, live_pct, feed_source = _get_24x7_live_quote(
+        sym, tkr=tkr, daily_df=valid_daily
+    )
+
+    intraday = tkr.history(period="2d", interval="1m", prepost=True)
     intraday = intraday.dropna(subset=["Close"]) if not intraday.empty else intraday
 
     latest_daily = valid_daily.iloc[-1]
     prev_daily = valid_daily.iloc[-2] if len(valid_daily) >= 2 else latest_daily
-    price = round(float(latest_daily["Close"]), 2)
+    price = live_price if live_price > 0 else round(float(latest_daily["Close"]), 2)
     day_high = round(float(latest_daily["High"]), 2)
     day_low = round(float(latest_daily["Low"]), 2)
-    prev_close = float(prev_daily["Close"])
+    prev_close = live_prev_close if live_prev_close > 0 else float(prev_daily["Close"])
 
     states = []
 
@@ -624,15 +703,16 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
 
         dates = sorted(list(set(intraday.index.date)))
         latest_day = intraday[intraday.index.date == dates[-1]]
-        if len(dates) >= 2:
+        if len(dates) >= 2 and live_prev_close <= 0:
             prev_intraday = intraday[intraday.index.date == dates[-2]]
             if not prev_intraday.empty:
                 prev_close = float(prev_intraday["Close"].iloc[-1])
 
         if not latest_day.empty:
-            price = round(float(latest_day["Close"].iloc[-1]), 2)
-            day_high = round(float(latest_day["High"].max()), 2)
-            day_low = round(float(latest_day["Low"].min()), 2)
+            if live_price <= 0:
+                price = round(float(latest_day["Close"].iloc[-1]), 2)
+            day_high = round(max(float(latest_day["High"].max()), price), 2)
+            day_low = round(min(float(latest_day["Low"].min()), price), 2)
 
         pct_today = round(((price - prev_close) / prev_close) * 100, 2) if prev_close else 0.0
         if not (MIN_GAIN_PCT <= pct_today <= MAX_GAIN_PCT):
@@ -674,6 +754,8 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
         if not (MIN_GAIN_PCT <= pct_today <= MAX_GAIN_PCT):
             return None
 
+        day_high = round(max(day_high, price), 2)
+        day_low = round(min(day_low, price), 2)
         tot_vol = float(latest_daily.get("Volume", 0))
         vwap = price
         vwap_diff = 0.0
@@ -795,7 +877,7 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
     live_ind = "🟢" if pct_today >= 0 else "🔴"
 
     block = "\n".join([
-        f"🔻 <b>[-{fall_pct}% Low]</b> | {live_ind} <b>Live Price: ₹{price:,.2f}</b> ({pct_today:+.2f}% today)",
+        f"🔻 <b>[-{fall_pct}% Low]</b> | {live_ind} <b>Live Price: ₹{price:,.2f}</b> ({pct_today:+.2f}% today) [{feed_source}]",
         listing_summary,
         f"• <b>{sym}</b> ({pct_today:+.2f}% today) | Live: ₹{price:,.2f}",
         f"  ✅ <b>Step 2 Pass ({len(matched_channels)} Good News Channel(s) - Today &amp; Yesterday Only):</b>",
@@ -811,6 +893,7 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
         "fall_pct": fall_pct,
         "pct_today": pct_today,
         "live_price": price,
+        "feed_source": feed_source,
         "channels": matched_channels,
         "block": block,
     }
@@ -864,6 +947,7 @@ def run_price_gain_scanner():
                 period="max",
                 interval="1d",
                 group_by="ticker",
+                prepost=True,
                 threads=True,
                 progress=False,
             )
@@ -960,6 +1044,7 @@ def run_price_gain_scanner():
                                 "pct_today": f"+{res['pct_today']}%",
                                 "peak_to_low_fall": f"-{res['fall_pct']}%",
                                 "live_price": res["live_price"],
+                                "feed_source": res["feed_source"],
                                 "channels": res["channels"],
                             }
                         )
@@ -983,4 +1068,20 @@ def run_price_gain_scanner():
         "step1_gain_and_fall_matches": len(step1_candidates),
         "new_alerts_sent": triggered,
         "total_alerted_today": len(alerted_list),
+    }
+
+
+def get_live_quote_24x7(symbol):
+    """Helper endpoint function to fetch 24/7 live price for any single NSE symbol anytime."""
+    clean_sym = symbol.replace(".NS", "").replace(".BO", "").strip().upper()
+    tkr = yf.Ticker(f"{clean_sym}.NS")
+    daily = tkr.history(period="5d", interval="1d", prepost=True)
+    price, prev_close, pct, source = _get_24x7_live_quote(clean_sym, tkr=tkr, daily_df=daily)
+    return {
+        "symbol": clean_sym,
+        "live_price": price,
+        "previous_close": prev_close,
+        "pct_change": pct,
+        "source": source,
+        "timestamp_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
     }

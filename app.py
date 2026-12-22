@@ -3,7 +3,11 @@ from export_pwa import generate_excel_response, get_manifest_response, make_png_
 from logger_config import LOG_BUFFER, get_logger
 from nse_alerts import build_news_and_filings_alert
 from stock_fetcher import fetch_batch_prices, get_all_nse_symbols
-from telegram_bot import run_price_gain_scanner, send_telegram_alert
+from telegram_bot import (
+    get_live_quote_24x7,
+    run_price_gain_scanner,
+    send_telegram_alert,
+)
 
 logger = get_logger(__name__)
 app = Flask(__name__)
@@ -26,7 +30,37 @@ def api_symbols():
 
 @app.route("/api/prices", methods=["POST"])
 def api_prices():
-    return jsonify(fetch_batch_prices((request.json or {}).get("symbols", [])))
+    symbols = (request.get_json(silent=True) or {}).get("symbols", [])
+    results = fetch_batch_prices(symbols)
+
+    # 24/7 Live Price Fallback: fill any missing/zero prices anytime (pre-open, post-market, off-hours)
+    enriched = []
+    for item in results:
+        if isinstance(item, dict):
+            sym = str(item.get("symbol") or "").strip().upper()
+            raw_price = item.get("price")
+            try:
+                num_price = float(raw_price)
+            except (TypeError, ValueError):
+                num_price = 0.0
+
+            if sym and num_price <= 0:
+                live = get_live_quote_24x7(sym)
+                if live.get("live_price", 0) > 0:
+                    item["price"] = live["live_price"]
+                    item["pct_change"] = live["pct_change"]
+                    item["source"] = live["source"]
+        enriched.append(item)
+
+    return jsonify(enriched)
+
+
+@app.route("/api/live-price/<symbol>", methods=["GET"])
+def api_live_price_single(symbol):
+    try:
+        return jsonify(get_live_quote_24x7(symbol))
+    except Exception as err:
+        return jsonify({"status": "error", "symbol": symbol, "details": str(err)}), 200
 
 
 @app.route("/api/export", methods=["POST"])
