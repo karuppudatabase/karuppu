@@ -27,8 +27,8 @@ MIN_FALL_PCT = 60.0
 MAX_FALL_PCT = 90.0
 
 # Requirement 3: 0% to 10% increase from that Post-High Low to Current Price
-MIN_RECOVERY_PCT = 0.0
-MAX_RECOVERY_PCT = 10.0
+MIN_RECOVERY_PCT = 10.0
+MAX_RECOVERY_PCT = 20.0
 
 # 1-minute cron-safe budget (48s safety buffer per cron tick so every 1-min hit checks cleanly & sends 1-by-1)
 MAX_CRON_SECONDS = 48
