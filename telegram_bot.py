@@ -26,9 +26,13 @@ IST = timezone(timedelta(hours=5, minutes=30))
 MIN_FALL_PCT = 60.0
 MAX_FALL_PCT = 90.0
 
-# Mandatory Gate 2: Strict Today Gain Range (+1.0% to +4.5% from your file)
+# Mandatory Gate 2: Strict Today Gain Range (+1.0% to +4.0%)
 MIN_GAIN_PCT = 1.0
 MAX_GAIN_PCT = 4.0
+
+# Mandatory Gate 3: Current Price must be 0% to 10% above Post-High Low
+MIN_RECOVERY_PCT = 0.0
+MAX_RECOVERY_PCT = 10.0
 
 # 1-minute cron-safe budget (48s safety buffer per cron tick so every 1-min hit checks cleanly & sends 1-by-1)
 MAX_CRON_SECONDS = 48
@@ -491,6 +495,10 @@ def _evaluate_step1_from_daily_df(daily_df, current_price):
             else 0.0
         )
 
+        # Mandatory Gate 3: reject stocks more than 10% above the post-high low.
+        if not (MIN_RECOVERY_PCT <= recovery_from_low_pct <= MAX_RECOVERY_PCT):
+            return False, peak_to_low_fall_pct, pct_today, "", valid
+
         line1 = (
             f"  ✅ <b>Step 1 Pass (Peak → Post-High Low):</b> ₹{peak_high:,.2f} → ₹{post_peak_low:,.2f} ({low_date}) "
             f"[<b>-{peak_to_low_fall_pct}%</b> | -₹{drop_rs:,.2f}]"
@@ -682,6 +690,25 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
     live_price, live_prev_close, live_pct, feed_source = _get_24x7_live_quote(
         sym, tkr=tkr, daily_df=valid_daily
     )
+
+    # Recheck Gate 3 against the resolved live price, not only the daily close.
+    if live_price > 0:
+        peak_idx = valid_daily["High"].idxmax()
+        peak_high = float(valid_daily.loc[peak_idx, "High"])
+        if live_price > peak_high:
+            post_peak = valid_daily.iloc[-1:]
+        else:
+            post_peak = valid_daily.loc[peak_idx:]
+        if post_peak.empty:
+            return None
+        post_peak_low = float(post_peak["Low"].min())
+        if post_peak_low <= 0:
+            return None
+        if live_price < post_peak_low:
+            post_peak_low = live_price
+        recovery_from_low_pct = ((live_price - post_peak_low) / post_peak_low) * 100
+        if not (MIN_RECOVERY_PCT <= recovery_from_low_pct <= MAX_RECOVERY_PCT):
+            return None
 
     intraday = tkr.history(period="2d", interval="1m", prepost=True)
     intraday = intraday.dropna(subset=["Close"]) if not intraday.empty else intraday
