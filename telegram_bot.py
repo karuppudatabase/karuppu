@@ -22,7 +22,15 @@ TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
-# Mandatory Gate 1: Strict Today Gain Range (+1.0% to +10.0% across ALL NSE stocks)
+# Requirement 2: 60% to 90% low from All-Time High (company starting to now)
+MIN_FALL_PCT = 60.0
+MAX_FALL_PCT = 90.0
+
+# Requirement 3: Current price maximum 10% increase from that Post-High Low (0% to +10%)
+MIN_RECOVERY_PCT = 0.0
+MAX_RECOVERY_PCT = 10.0
+
+# Requirement 4: Today daily gain strictly +1.0% to +10.0%
 MIN_GAIN_PCT = 1.0
 MAX_GAIN_PCT = 10.0
 
@@ -426,83 +434,11 @@ def _get_nifty_regime():
     return "🟡 Nifty 50: Neutral"
 
 
-def _evaluate_step1_from_daily_df(daily_df, current_price):
-    try:
-        valid = daily_df[
-            (daily_df["High"] > 0) & (daily_df["Low"] > 0) & (daily_df["Close"] > 0)
-        ]
-        if len(valid) < 2:
-            return False, 0.0, 0.0, "", valid
-
-        prev_close = float(valid["Close"].iloc[-2])
-        pct_today = round(((current_price - prev_close) / prev_close) * 100, 2) if prev_close > 0 else 0.0
-
-        # Check ALL NSE stocks gaining +1.0% to +10.0% today (no ATH or low restrictions)
-        if not (MIN_GAIN_PCT <= pct_today <= MAX_GAIN_PCT):
-            return False, 0.0, pct_today, "", valid
-
-        first_row = valid.iloc[0]
-        list_date = valid.index[0].strftime("%d %b %Y")
-        init_price = (
-            float(first_row["Open"])
-            if first_row["Open"] > 0
-            else float(first_row["Close"])
-        )
-        init_price = round(init_price, 2)
-
-        peak_idx = valid["High"].idxmax()
-        peak_high = round(float(valid.loc[peak_idx, "High"]), 2)
-        peak_date = peak_idx.strftime("%d %b %Y")
-
-        if current_price > peak_high:
-            peak_high = round(float(current_price), 2)
-            peak_date = datetime.now(IST).strftime("%d %b %Y")
-            post_peak = valid.iloc[-1:]
-        else:
-            post_peak = valid.loc[peak_idx:]
-
-        rise_from_list_pct = (
-            round(((peak_high - init_price) / init_price) * 100, 1)
-            if init_price > 0
-            else 0.0
-        )
-
-        low_idx = post_peak["Low"].idxmin()
-        post_peak_low = round(float(post_peak.loc[low_idx, "Low"]), 2)
-        low_date = low_idx.strftime("%d %b %Y")
-
-        if 0 < current_price < post_peak_low:
-            post_peak_low = round(float(current_price), 2)
-            low_date = datetime.now(IST).strftime("%d %b %Y")
-
-        drop_rs = round(peak_high - post_peak_low, 2)
-        peak_to_low_fall_pct = (
-            round((drop_rs / peak_high) * 100, 2) if peak_high > 0 else 0.0
-        )
-
-        recovery_from_low_pct = (
-            round(((current_price - post_peak_low) / post_peak_low) * 100, 1)
-            if post_peak_low > 0
-            else 0.0
-        )
-
-        line1 = (
-            f"  ✅ <b>Step 1 Pass (Today Gain +{pct_today}%):</b> Peak ₹{peak_high:,.2f} → Post-High Low ₹{post_peak_low:,.2f} ({low_date}) "
-            f"[<b>-{peak_to_low_fall_pct}%</b> | -₹{drop_rs:,.2f}]"
-        )
-        line2 = (
-            f"  🏛️ <b>Listing → Peak:</b> ₹{init_price:,.2f} ({list_date}) → ₹{peak_high:,.2f} ({peak_date}) [+{rise_from_list_pct}%]"
-        )
-        line3 = (
-            f"  📍 <b>Live Price vs Post-High Low:</b> ₹{current_price:,.2f} ({recovery_from_low_pct:+.1f}% from that low)"
-        )
-        summary = "\n".join([line1, line2, line3])
-        return True, peak_to_low_fall_pct, pct_today, summary, valid
-    except Exception:
-        return False, 0.0, 0.0, "", daily_df
-
-
-def _check_step2_good_news_today_or_yesterday(sym, prefetched_channel_items=None):
+def _check_gate1_event_news(sym, prefetched_channel_items=None):
+    """
+    Gate 1 (Strict Order Step 1): Available Event / Good News Check (Today or Yesterday).
+    Returns (passed, formatted_news_str, matched_channels).
+    """
     now_ist = datetime.now(IST)
     today_date = now_ist.date()
     yesterday_date = today_date - timedelta(days=1)
@@ -514,6 +450,7 @@ def _check_step2_good_news_today_or_yesterday(sym, prefetched_channel_items=None
     seen_titles = set()
     matched_channels = []
 
+    # 1. Check prefetched 42 Indian financial & exchange RSS channels first (instant in-memory)
     for art in prefetched_channel_items or []:
         dt_ist = art.get("dt_ist")
         if not _is_today_or_yesterday(dt_ist, today_date, yesterday_date):
@@ -544,6 +481,7 @@ def _check_step2_good_news_today_or_yesterday(sym, prefetched_channel_items=None
         if len(matched_headlines) >= 4:
             break
 
+    # 2. Check Google News India queries for symbol-specific events/news
     if len(matched_headlines) < 4:
         rss_host = "https://news." + "google.com" + "/rss/search?q="
         for q_template in GOOGLE_NEWS_CHANNEL_QUERIES:
@@ -619,6 +557,7 @@ def _check_step2_good_news_today_or_yesterday(sym, prefetched_channel_items=None
             except Exception:
                 continue
 
+    # 3. Check NSE/BSE Corporate Filings & Events
     if not matched_headlines:
         try:
             _, updates, _ = build_news_and_filings_alert(symbol=sym, max_age_mins=2880)
@@ -653,6 +592,95 @@ def _check_step2_good_news_today_or_yesterday(sym, prefetched_channel_items=None
     return True, joined_news, matched_channels
 
 
+def _evaluate_gates_2_3_4_from_daily_df(daily_df, current_price):
+    """
+    Strict Sequential Verification:
+    - Gate 2: 60% to 90% low from All-Time High (company listing/starting to now)
+    - Gate 3: Current price is 0% to +10% maximum increase above that Post-High Low
+    - Gate 4: Daily gain is strictly +1.0% to +10.0%
+    """
+    try:
+        valid = daily_df[
+            (daily_df["High"] > 0) & (daily_df["Low"] > 0) & (daily_df["Close"] > 0)
+        ]
+        if len(valid) < 2:
+            return False, 0.0, 0.0, "", valid
+
+        first_row = valid.iloc[0]
+        list_date = valid.index[0].strftime("%d %b %Y")
+        init_price = (
+            float(first_row["Open"])
+            if first_row["Open"] > 0
+            else float(first_row["Close"])
+        )
+        init_price = round(init_price, 2)
+
+        peak_idx = valid["High"].idxmax()
+        peak_high = round(float(valid.loc[peak_idx, "High"]), 2)
+        peak_date = peak_idx.strftime("%d %b %Y")
+
+        if current_price > peak_high:
+            peak_high = round(float(current_price), 2)
+            peak_date = datetime.now(IST).strftime("%d %b %Y")
+            post_peak = valid.iloc[-1:]
+        else:
+            post_peak = valid.loc[peak_idx:]
+
+        rise_from_list_pct = (
+            round(((peak_high - init_price) / init_price) * 100, 1)
+            if init_price > 0
+            else 0.0
+        )
+
+        low_idx = post_peak["Low"].idxmin()
+        post_peak_low = round(float(post_peak.loc[low_idx, "Low"]), 2)
+        low_date = low_idx.strftime("%d %b %Y")
+
+        if 0 < current_price < post_peak_low:
+            post_peak_low = round(float(current_price), 2)
+            low_date = datetime.now(IST).strftime("%d %b %Y")
+
+        drop_rs = round(peak_high - post_peak_low, 2)
+        peak_to_low_fall_pct = (
+            round((drop_rs / peak_high) * 100, 2) if peak_high > 0 else 0.0
+        )
+
+        # Gate 2: Must be 60% to 90% low from All-Time High (company start to now)
+        if not (MIN_FALL_PCT <= peak_to_low_fall_pct <= MAX_FALL_PCT):
+            return False, peak_to_low_fall_pct, 0.0, "", valid
+
+        recovery_from_low_pct = (
+            round(((current_price - post_peak_low) / post_peak_low) * 100, 1)
+            if post_peak_low > 0
+            else 0.0
+        )
+
+        # Gate 3: Maximum 10% increase from that Post-High Low (0% to +10%)
+        if not (MIN_RECOVERY_PCT <= recovery_from_low_pct <= MAX_RECOVERY_PCT):
+            return False, peak_to_low_fall_pct, 0.0, "", valid
+
+        # Gate 4: Today gain strictly +1.0% to +10.0%
+        prev_close = float(valid["Close"].iloc[-2])
+        pct_today = round(((current_price - prev_close) / prev_close) * 100, 2) if prev_close > 0 else 0.0
+        if not (MIN_GAIN_PCT <= pct_today <= MAX_GAIN_PCT):
+            return False, peak_to_low_fall_pct, pct_today, "", valid
+
+        line1 = (
+            f"  ✅ <b>Gate 2 Pass (Peak → Post-High Low):</b> ₹{peak_high:,.2f} → ₹{post_peak_low:,.2f} ({low_date}) "
+            f"[<b>-{peak_to_low_fall_pct}%</b> | -₹{drop_rs:,.2f}]"
+        )
+        line2 = (
+            f"  🏛️ <b>Company Start → Peak:</b> ₹{init_price:,.2f} ({list_date}) → ₹{peak_high:,.2f} ({peak_date}) [+{rise_from_list_pct}%]"
+        )
+        line3 = (
+            f"  ✅ <b>Gate 3 Pass (Max +10% from Low):</b> ₹{current_price:,.2f} (<b>{recovery_from_low_pct:+.1f}%</b> above post-high low)"
+        )
+        summary = "\n".join([line1, line2, line3])
+        return True, peak_to_low_fall_pct, pct_today, summary, valid
+    except Exception:
+        return False, 0.0, 0.0, "", daily_df
+
+
 def _calc_wilder_rsi(closes, period=14):
     delta = closes.diff()
     gain = delta.clip(lower=0)
@@ -663,20 +691,36 @@ def _calc_wilder_rsi(closes, period=14):
     return round(float((100 - (100 / (1 + rs))).iloc[-1]), 1)
 
 
-def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_channel_items):
-    has_news, news_str, matched_channels = _check_step2_good_news_today_or_yesterday(
-        sym, prefetched_channel_items=prefetched_channel_items
-    )
-    if not has_news:
-        return None
-
+def _verify_and_build_alert(sym, valid_daily, listing_summary, fall_pct, news_str, matched_channels):
+    """
+    Final live intraday verification of Gates 2, 3 & 4 before sending 1-by-1 to Telegram.
+    """
     ticker = f"{sym}.NS"
     tkr = yf.Ticker(ticker)
 
-    # Fetch 24/7 live quote (live market, pre-market, post-market, or off-hours LTP)
+    # Fetch 24/7 live quote
     live_price, live_prev_close, live_pct, feed_source = _get_24x7_live_quote(
         sym, tkr=tkr, daily_df=valid_daily
     )
+
+    # Re-verify Gate 2 & Gate 3 against live price
+    if live_price > 0:
+        peak_idx = valid_daily["High"].idxmax()
+        peak_high = max(float(valid_daily.loc[peak_idx, "High"]), live_price)
+        post_peak = valid_daily.iloc[-1:] if live_price >= float(valid_daily.loc[peak_idx, "High"]) else valid_daily.loc[peak_idx:]
+        if post_peak.empty:
+            return None
+        post_peak_low = min(float(post_peak["Low"].min()), live_price)
+        if post_peak_low <= 0 or peak_high <= 0:
+            return None
+
+        live_fall_pct = ((peak_high - post_peak_low) / peak_high) * 100
+        if not (MIN_FALL_PCT <= live_fall_pct <= MAX_FALL_PCT):
+            return None
+
+        recovery_from_low_pct = ((live_price - post_peak_low) / post_peak_low) * 100
+        if not (MIN_RECOVERY_PCT <= recovery_from_low_pct <= MAX_RECOVERY_PCT):
+            return None
 
     intraday = tkr.history(period="2d", interval="1m", prepost=True)
     intraday = intraday.dropna(subset=["Close"]) if not intraday.empty else intraday
@@ -709,6 +753,7 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
             day_high = round(max(float(latest_day["High"].max()), price), 2)
             day_low = round(min(float(latest_day["Low"].min()), price), 2)
 
+        # Gate 4 Live Check: +1.0% to +10.0% today
         pct_today = round(((price - prev_close) / prev_close) * 100, 2) if prev_close else 0.0
         if not (MIN_GAIN_PCT <= pct_today <= MAX_GAIN_PCT):
             return None
@@ -872,11 +917,11 @@ def _process_candidate(sym, valid_daily, listing_summary, fall_pct, prefetched_c
     live_ind = "🟢" if pct_today >= 0 else "🔴"
 
     block = "\n".join([
-        f"🚀 <b>[{pct_today:+.2f}% Today]</b> | {live_ind} <b>Live Price: ₹{price:,.2f}</b> [{feed_source}]",
-        listing_summary,
-        f"• <b>{sym}</b> ({pct_today:+.2f}% today) | Live: ₹{price:,.2f}",
-        f"  ✅ <b>Step 2 Pass ({len(matched_channels)} Good News Channel(s) - Today &amp; Yesterday Only):</b>",
+        f"🔻 <b>[-{fall_pct}% Low]</b> | {live_ind} <b>Live Price: ₹{price:,.2f}</b> (<b>+{pct_today}% today</b>) [{feed_source}]",
+        f"• <b>{sym}</b> (+{pct_today}% today) | Live: ₹{price:,.2f}",
+        f"  ✅ <b>Gate 1 Pass (Available Event/News - {len(matched_channels)} Channel(s)):</b>",
         f"    {news_str}",
+        listing_summary,
         f"  {high_hint} Today High: ₹{day_high} | {low_hint} Today Low: ₹{day_low}",
         f"  {buy_hint} Buy Vol: {int(green_vol):,} ({buy_pct}%) | Val: ₹{buy_val_cr} Cr",
         f"  {sell_hint} Sell Vol: {int(red_vol):,} ({sell_pct}%) | Val: ₹{sell_val_cr} Cr",
@@ -930,12 +975,40 @@ def run_price_gain_scanner():
 
     pending_syms = [s for s in slice_syms if s not in already_alerted]
 
-    step1_candidates = []
-    scanned_count = 0
+    # =========================================================================
+    # STEP 1 (Requirement 1): Available Event / Good News Check FIRST
+    # =========================================================================
+    gate1_news_passed = []
+    if pending_syms:
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+            future_to_sym = {
+                executor.submit(_check_gate1_event_news, sym, prefetched_channel_items): sym
+                for sym in pending_syms
+            }
+            for future in as_completed(future_to_sym):
+                if time.time() - scan_start > MAX_CRON_SECONDS * 0.55:
+                    break
+                sym = future_to_sym[future]
+                try:
+                    has_news, news_str, matched_channels = future.result()
+                    if has_news:
+                        gate1_news_passed.append((sym, news_str, matched_channels))
+                except Exception:
+                    continue
+
+    # =========================================================================
+    # STEP 2 (Requirements 2, 3, 4): Only for stocks that PASSED Gate 1 News:
+    #   2. 60% to 90% low from All-Time High (company starting to now)
+    #   3. Maximum 10% increase from that Post-High Low (0% to +10%)
+    #   4. Today gain strictly +1.0% to +10.0%
+    # =========================================================================
+    all_gates_candidates = []
     stocks_with_data = 0
 
-    if pending_syms:
-        tickers = [f"{s}.NS" for s in pending_syms]
+    if gate1_news_passed:
+        news_syms = [item[0] for item in gate1_news_passed]
+        news_map = {item[0]: (item[1], item[2]) for item in gate1_news_passed}
+        tickers = [f"{s}.NS" for s in news_syms]
         try:
             bulk_df = yf.download(
                 tickers,
@@ -947,15 +1020,14 @@ def run_price_gain_scanner():
                 progress=False,
             )
         except Exception as dl_err:
-            logger.error(f"1-min slice download error: {dl_err}")
+            logger.error(f"History download error: {dl_err}")
             bulk_df = None
 
         if bulk_df is not None:
-            for sym in pending_syms:
-                scanned_count += 1
+            for sym in news_syms:
                 ticker = f"{sym}.NS"
                 try:
-                    sub = _extract_ticker_df(bulk_df, ticker, len(pending_syms))
+                    sub = _extract_ticker_df(bulk_df, ticker, len(news_syms))
                     if sub is None or sub.empty or "Close" not in sub:
                         continue
 
@@ -968,88 +1040,75 @@ def run_price_gain_scanner():
                     if current_price <= 0:
                         continue
 
-                    passed_step1, fall_pct, pct_today, listing_summary, valid_daily = (
-                        _evaluate_step1_from_daily_df(sub, current_price)
+                    passed_234, fall_pct, pct_today, listing_summary, valid_daily = (
+                        _evaluate_gates_2_3_4_from_daily_df(sub, current_price)
                     )
-                    if passed_step1:
-                        step1_candidates.append(
-                            (sym, valid_daily, listing_summary, fall_pct, pct_today)
+                    if passed_234:
+                        news_str, matched_channels = news_map[sym]
+                        all_gates_candidates.append(
+                            (sym, valid_daily, listing_summary, fall_pct, news_str, matched_channels)
                         )
                 except Exception:
                     continue
 
-    # Sort by highest daily gain % first
-    step1_candidates.sort(key=lambda x: x[4], reverse=True)
+    # Sort candidates deterministically so they execute strictly one by one in order
+    all_gates_candidates.sort(key=lambda x: x[3], reverse=True)
 
+    # =========================================================================
+    # STEP 3 (Requirements 5 & 6): Execute Strictly One-by-One -> Pass One -> Next
+    # =========================================================================
     triggered = []
 
-    if step1_candidates:
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-            future_to_sym = {
-                executor.submit(
-                    _process_candidate,
-                    sym,
-                    valid_daily,
-                    listing_summary,
-                    fall_pct,
-                    prefetched_channel_items,
-                ): sym
-                for sym, valid_daily, listing_summary, fall_pct, _ in step1_candidates
-            }
+    for sym, valid_daily, listing_summary, fall_pct, news_str, matched_channels in all_gates_candidates:
+        if time.time() - scan_start > MAX_CRON_SECONDS:
+            logger.warning("Reached 48s 1-minute cron ceiling; remaining stocks checked on next tick.")
+            break
 
-            for future in as_completed(future_to_sym):
-                if time.time() - scan_start > MAX_CRON_SECONDS:
-                    logger.warning("Reached 48s 1-minute cron ceiling; remaining stocks checked on next tick.")
-                    break
+        try:
+            res = _verify_and_build_alert(
+                sym, valid_daily, listing_summary, fall_pct, news_str, matched_channels
+            )
+            if not res:
+                continue
 
-                sym = future_to_sym[future]
-                try:
-                    res = future.result()
-                    if not res:
+            with _TG_SEND_LOCK:
+                fresh_list, fresh_pinned_id = _get_alerted_from_telegram()
+                if fresh_list:
+                    pinned_id = fresh_pinned_id or pinned_id
+                    if sym in fresh_list:
+                        already_alerted.update(fresh_list)
                         continue
+                    for s in fresh_list:
+                        if s not in already_alerted:
+                            already_alerted.add(s)
+                            alerted_list.append(s)
 
-                    with _TG_SEND_LOCK:
-                        fresh_list, fresh_pinned_id = _get_alerted_from_telegram()
-                        if fresh_list:
-                            pinned_id = fresh_pinned_id or pinned_id
-                            if sym in fresh_list:
-                                already_alerted.update(fresh_list)
-                                continue
-                            for s in fresh_list:
-                                if s not in already_alerted:
-                                    already_alerted.add(s)
-                                    alerted_list.append(s)
-
-                        if sym in already_alerted:
-                            continue
-
-                        already_alerted.add(sym)
-                        alerted_list.append(sym)
-                        _sync_alerted_to_telegram(alerted_list, pinned_id=pinned_id)
-
-                        single_msg = (
-                            f"📈 <b>Alert #{len(alerted_list)} Today ({len(active_channels)} News Channels)</b> | {nifty_banner}\n\n"
-                            f"{res['block']}"
-                        )
-                        send_telegram_alert(single_msg)
-                        time.sleep(0.3)
-
-                        triggered.append(
-                            {
-                                "symbol": sym,
-                                "pct_today": f"+{res['pct_today']}%",
-                                "peak_to_low_fall": f"-{res['fall_pct']}%",
-                                "live_price": res["live_price"],
-                                "feed_source": res["feed_source"],
-                                "channels": res["channels"],
-                            }
-                        )
-                except Exception:
+                if sym in already_alerted:
                     continue
 
-    triggered.sort(
-        key=lambda x: float(x["pct_today"].strip("+%")), reverse=True
-    )
+                already_alerted.add(sym)
+                alerted_list.append(sym)
+                _sync_alerted_to_telegram(alerted_list, pinned_id=pinned_id)
+
+                single_msg = (
+                    f"📉 <b>Alert #{len(alerted_list)} Today ({len(active_channels)} News Channels)</b> | {nifty_banner}\n\n"
+                    f"{res['block']}"
+                )
+                send_telegram_alert(single_msg)
+                time.sleep(0.3)
+
+                triggered.append(
+                    {
+                        "symbol": sym,
+                        "pct_today": f"+{res['pct_today']}%",
+                        "peak_to_low_fall": f"-{res['fall_pct']}%",
+                        "live_price": res["live_price"],
+                        "feed_source": res["feed_source"],
+                        "channels": res["channels"],
+                    }
+                )
+        except Exception:
+            continue
 
     elapsed_sec = round(time.time() - scan_start, 1)
     return {
@@ -1059,9 +1118,10 @@ def run_price_gain_scanner():
         "nifty": nifty_banner,
         "cron_slice": f"{current_slice + 1} of {total_slices} ({start_idx + 1}-{start_idx + len(slice_syms)} of {len(all_syms)})",
         "news_channels_active": len(active_channels),
-        "symbols_scanned": scanned_count,
+        "symbols_checked_gate1_news": len(pending_syms),
+        "gate1_event_news_matches": len(gate1_news_passed),
         "stocks_with_valid_data": stocks_with_data,
-        "step1_gain_matches": len(step1_candidates),
+        "gates_2_3_4_matches": len(all_gates_candidates),
         "new_alerts_sent": triggered,
         "total_alerted_today": len(alerted_list),
     }
